@@ -1,0 +1,50 @@
+# Agent wire protocol (v0)
+
+The agent listens on **127.0.0.1:7878 on the Mac only**. Reach it from Linux through SSH:
+
+    ssh -N -L 7878:127.0.0.1:7878 mbp
+
+Each TCP connection starts with one command line (`\n`-terminated) that picks its mode.
+
+## `list`
+Replies with one JSON line, then closes:
+
+    [{"id":1234,"pid":567,"app":"TextEdit","title":"Untitled","x":100,"y":80,"w":800,"h":600,"onscreen":true,"scale":2}, ...]
+
+`scale` is the display's pixels per point. The video's pixel size divided by `scale` gives the window's size in points.
+
+`x, y, w, h` are in points, in global Mac screen coordinates (top-left origin). These are layer-0 (normal app) windows only.
+
+## `stream <id>`
+The agent sends raw **HEVC (H.265) Annex B** (no framing) until either side closes. Details:
+- It starts with a keyframe and repeats VPS/SPS/PPS on every keyframe.
+- Resolution is the window's native pixel size (points × backing scale, rounded to even). When the window resizes, it changes in-stream with a new keyframe.
+- Frames arrive only when the window content changes, so a static window sends nothing after the first frame.
+- The window's content is captured even when it is covered. The stream pauses while the window is minimized.
+
+To test it:
+
+    (echo "stream 1234"; cat) | nc 127.0.0.1 7878 | ffplay -f hevc -fflags nobuffer -flags low_delay -probesize 32 -
+
+## `input <id>`
+The client sends JSON lines. Coordinates are points relative to the window's top-left corner, including the title bar, which is the same area the video shows.
+
+| message | effect |
+|---|---|
+| `{"t":"focus"}` | Bring the app and window to the front. Send this when the local window gains focus, since keys go to the Mac's frontmost window. |
+| `{"t":"move","x":..,"y":..}` | Moves the pointer. It becomes a drag while a button is held. |
+| `{"t":"down","x":..,"y":..,"b":0,"n":1}` | Button down. `b`: 0 left, 1 right, 2 middle. `n`: click count (2 = double-click). It also focuses the window. |
+| `{"t":"up","x":..,"y":..,"b":0,"n":1}` | Button up. |
+| `{"t":"scroll","x":..,"y":..,"dx":0,"dy":-40}` | Pixel scroll at that point. |
+| `{"t":"key","code":0,"down":true}` | macOS virtual keycode (kVK_*). Modifier keys (55 Cmd, 56 Shift, 58 Opt, 59 Ctrl, ...) are tracked and applied to later events. |
+| `{"t":"text","s":"hello 👋"}` | Types a Unicode string, independent of the Mac's keyboard layout. |
+| `{"t":"resize","w":800,"h":600}` | Resizes the Mac window, in points. The stream follows within about 0.2 s. |
+
+The agent also writes events back on the input connection, as JSON lines. They report the window's menus, dropdowns, popovers and tooltips, which macOS draws as separate windows:
+
+    {"t":"popup","id":5678,"x":300,"y":120,"w":371,"h":595}   appeared or moved (points, relative to this window)
+    {"t":"popup_closed","id":5678}
+
+`x, y, w, h` cover only the part of the popup that lies over this window. Open `stream <popup id> <this window id>` to get video of exactly that part. Its background shows only this window, so it can be drawn on top of the window's video as is. Popups need no input connection. Clicks on the window at a popup's position land on the popup on the Mac, because it is on top there.
+
+Input currently brings the window to the front and moves the Mac's real cursor.
