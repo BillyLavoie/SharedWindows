@@ -164,6 +164,8 @@ final class InputTarget {
             e?.flags = flags
             e?.post(tap: .cghidEventTap)
             if t == "up" { buttons &= ~(1 << btn) }
+        case "key" where !keyboardReady(), "text" where !keyboardReady():
+            return
         case "key":
             let code = UInt16(num("code")), down = m["down"] as? Bool ?? true
             if let f = Self.modifierFlags[code] { if down { flags.insert(f) } else { flags.remove(f) } }
@@ -174,10 +176,17 @@ final class InputTarget {
             let utf16 = Array((m["s"] as? String ?? "").utf16)
             for chunk in stride(from: 0, to: utf16.count, by: 20).map({ Array(utf16[$0..<min($0 + 20, utf16.count)]) }) {
                 for down in [true, false] {
-                    let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down)
+                    // the key code matters to apps that handle keys, not text (Space = Quick Look in Messages)
+                    let e = CGEvent(keyboardEventSource: src, virtualKey: UInt16(num("code")), keyDown: down)
                     e?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
                     e?.post(tap: .cghidEventTap)
                 }
+            }
+        case "clipboard":
+            let text = m["s"] as? String ?? ""
+            DispatchQueue.main.sync {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
             }
         case "resize":
             // ask Defi's live state: a window can be left floating (e.g. the agent restarted mid-share)
@@ -231,9 +240,24 @@ final class InputTarget {
 
     /// True when this is the topmost normal window on screen; lets clicks skip the (slow) refocus.
     private func isFrontmost() -> Bool {
+        // the app must be the active one too: the top window of the stacking order can belong to an inactive app
+        guard isActiveApp() else { return false }
         let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let top = infos.first { ($0[kCGWindowLayer as String] as? Int) == 0 }
         return (top?[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
+    }
+
+    private func isActiveApp() -> Bool {
+        windowPID(windowID).map { $0 == NSWorkspace.shared.frontmostApplication?.processIdentifier } ?? false
+    }
+
+    /// Keys go to the active app, whatever it is: only post them when that is this window's app.
+    private func keyboardReady() -> Bool {
+        if isActiveApp() { return true }
+        focus()
+        if isActiveApp() { return true }
+        log("input \(windowID): dropped a key, its app could not be brought to the front")
+        return false
     }
 
     private func focus() {
@@ -242,6 +266,13 @@ final class InputTarget {
         if defiAvailable, defi("focus-window-id", "\(windowID)") != nil { waitUntilStill() }
         // AX frontmost works from a background agent; NSRunningApplication.activate is subject to cooperative activation
         AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if !isActiveApp(), let url = NSRunningApplication(processIdentifier: pid)?.bundleURL {
+            // macOS can ignore the AX request; activating like a Dock click is honoured
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+            for _ in 0..<25 where !isActiveApp() { usleep(20_000) } // at most ~0.5 s
+        }
         if let w = axWindow() {
             AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
             AXUIElementPerformAction(w, kAXRaiseAction as CFString)

@@ -86,6 +86,16 @@ func handle(_ c: Conn) {
     case ("icon", _) where first.count > 5:
         let name = String(first.dropFirst(5))
         if let png = appIconPNG(name) { c.write(png) } else { c.write(Data("error: no Mac app named \(name)\n".utf8)) }
+    case ("apps", _):
+        c.write(Data((appsJSON() + "\n").utf8))
+    case ("quit", _) where first.count > 5:
+        // a polite quit, like Cmd+Q: the app may ask to save documents first
+        let name = String(first.dropFirst(5))
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.localizedName?.lowercased() == name.lowercased()
+        }
+        apps.forEach { $0.terminate() }
+        c.write(Data((apps.isEmpty ? "error: \(name) is not running\n" : "ok\n").utf8))
     case ("open", _) where first.count > 5:
         // launch (or, if running, reopen the main window of) an app by name, like `open -a Messages`
         let name = String(first.dropFirst(5))
@@ -105,18 +115,33 @@ func handle(_ c: Conn) {
         while let line = c.readLine() { target.handle(line) }
         target.done = true
     default:
-        c.write(Data("error: expected `list`, `open <app>`, `icon <app>`, `stream <id>` or `input <id>`\n".utf8))
+        c.write(Data("error: expected `list`, `apps`, `open <app>`, `quit <app>`, `icon <app>`, `stream <id>` or `input <id>`\n".utf8))
     }
+}
+
+let appDirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities",
+               FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+
+/// Installed apps (by the name `open -a` takes) and whether each is running, for the client's app search.
+func appsJSON() -> String {
+    let running = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        .compactMap { $0.localizedName })
+    var names = running
+    for dir in appDirs {
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where f.hasSuffix(".app") {
+            names.insert(String(f.dropLast(4)))
+        }
+    }
+    let apps = names.sorted { $0.lowercased() < $1.lowercased() }.map { ["name": $0, "running": running.contains($0)] }
+    return String(decoding: (try? JSONSerialization.data(withJSONObject: apps)) ?? Data("[]".utf8), as: UTF8.self)
 }
 
 /// The app's icon as a 256x256 PNG. Finds the app by its display name, running or installed.
 func appIconPNG(_ name: String) -> Data? {
     let running = NSWorkspace.shared.runningApplications.first { $0.localizedName?.lowercased() == name.lowercased() }
     let fm = FileManager.default
-    let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
-                fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
     guard let path = running?.bundleURL?.path
-            ?? dirs.map({ "\($0)/\(name).app" }).first(where: { fm.fileExists(atPath: $0) }) else { return nil }
+            ?? appDirs.map({ "\($0)/\(name).app" }).first(where: { fm.fileExists(atPath: $0) }) else { return nil }
     let icon = NSWorkspace.shared.icon(forFile: path)
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256, bitsPerSample: 8,
                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -206,6 +231,9 @@ func listWindowsJSON() -> String {
             "title": w[kCGWindowName as String] ?? "",
             "x": b.minX, "y": b.minY, "w": b.width, "h": b.height,
             "onscreen": w[kCGWindowIsOnscreen as String] as? Bool ?? false,
+            // false for helper processes (AutoFill, save panels, ...) that have windows but no Dock icon
+            "regular": (w[kCGWindowOwnerPID as String] as? NSNumber).flatMap {
+                NSRunningApplication(processIdentifier: $0.int32Value)?.activationPolicy == .regular } ?? false,
             "scale": backingScale(b),
         ]
     }

@@ -38,7 +38,7 @@ CHARS = {"a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8,
          "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23,
          "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34,
          "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46,
-         ".": 47, "`": 50}
+         ".": 47, "`": 50, " ": 49}
 
 
 def mac_keycode(keyname, char):
@@ -56,14 +56,17 @@ def selftest():
     assert mac_keycode("Control_L", None) == 55 and mac_keycode("Return", None) == 36
     assert mac_keycode("a", "a") == 0 and mac_keycode("n", "n") == 45 and mac_keycode("c", "c") == 8
     assert mac_keycode("v", "v") == 9 and mac_keycode("b", "b") == 11 and mac_keycode("slash", "/") == 44
+    assert CHARS.get(" ") == 49 and CHARS.get("J".lower()) == 38
     assert mac_keycode("grave", "`") == 50 and mac_keycode("q", "q") == 12 and mac_keycode("m", "m") == 46
     assert fit(200, 100, 100, 100) == (1.0, 50.0, 0.0)
     assert app_id("Visual Studio Code") == "sharedwindows.visual_studio_code" and app_id("1Password") == "sharedwindows._1password"
+    assert not is_real_window({"regular": False, "w": 800, "h": 600, "onscreen": True})
+    assert is_real_window({"w": 800, "h": 600, "onscreen": True})
     assert desktop_quote('a "b" $c') == '"a \\"b\\" \\$c"' and slug("Visual Studio Code") == "visual-studio-code"
     assert [w["id"] for w in app_windows("messages", [
         {"id": 1, "app": "Messages", "w": 800, "h": 600, "onscreen": True},
         {"id": 2, "app": "Messages", "w": 20, "h": 20, "onscreen": True},     # helper window: too small
-        {"id": 3, "app": "Messages", "w": 800, "h": 600, "onscreen": False},  # other Space: only if none on screen
+        {"id": 3, "app": "Messages", "w": 800, "h": 600, "onscreen": False},  # off-screen: not usable
         {"id": 4, "app": "Mail", "w": 800, "h": 600, "onscreen": True}])] == [1]
     print("selftest ok")
 
@@ -96,13 +99,15 @@ def list_windows():
 
 
 def is_real_window(w):
-    return w["w"] >= 100 and w["h"] >= 60  # skips apps' tiny helper/utility windows
+    # skips helper processes (AutoFill, save panels: no Dock icon), apps' tiny utility windows, and off-screen
+    # windows: mostly invisible untitled windows apps keep around, otherwise minimized/other-Space ones that
+    # can't stream until they are back on screen
+    return w.get("regular", True) and w["onscreen"] and w["w"] >= 100 and w["h"] >= 60
 
 
 def app_windows(name, wins):
-    """An app's windows, preferring the ones on screen (others sit on another Space or are minimized)."""
-    mine = [w for w in wins if w["app"].lower() == name.lower() and is_real_window(w)]
-    return [w for w in mine if w["onscreen"]] or mine
+    """An app's usable windows; none means find_or_launch asks the Mac to (re)open the app."""
+    return [w for w in wins if w["app"].lower() == name.lower() and is_real_window(w)]
 
 
 def find_or_launch(name):
@@ -156,6 +161,38 @@ def fetch_icon(name):
     return app_id(name)
 
 
+def list_apps():
+    s, data = connect("apps"), b""
+    while chunk := s.recv(65536):
+        data += chunk
+    return json.loads(data)
+
+
+def launch_app(name):
+    """Opens an app the way its launcher entry does: one instance per app, launched on the Mac if needed."""
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--app", name])
+
+
+def pinned_apps():
+    """Apps pinned to the launcher: the ones with a SharedWindows launcher entry."""
+    d, names = os.path.expanduser("~/.local/share/applications"), []
+    for f in sorted(os.listdir(d) if os.path.isdir(d) else []):
+        if f.startswith("sharedwindows.") and f.endswith(".desktop"):
+            kf = GLib.KeyFile()
+            try:
+                kf.load_from_file(os.path.join(d, f), GLib.KeyFileFlags.NONE)
+                names.append(kf.get_string("Desktop Entry", "X-SharedWindows-App"))
+            except GLib.Error:
+                pass  # not ours or from an older version without the key
+    return names
+
+
+def uninstall_shortcut(name):
+    for path in (shortcut_path(name), os.path.expanduser(f"~/.local/share/icons/hicolor/256x256/apps/{app_id(name)}.png")):
+        if os.path.exists(path):
+            os.remove(path)
+
+
 def shortcut_path(name):
     return os.path.expanduser(f"~/.local/share/applications/{app_id(name)}.desktop")
 
@@ -170,12 +207,13 @@ def install_shortcut(name):
         f.write("[Desktop Entry]\nType=Application\n"
                 f"Name={name} (Mac)\nComment={name} from the Mac, via SharedWindows\n"
                 f"Exec={exec_line}\nIcon={icon}\nTerminal=false\n"
-                f"StartupWMClass={app_id(name)}\n")
+                f"StartupWMClass={app_id(name)}\nX-SharedWindows-App={name}\n")
     print(f"installed {path}")
 
 
 class Picker(Gtk.ApplicationWindow):
-    """Lists the Mac's windows; click (or Enter on) one to open it here. Stays open to pick more."""
+    """The Mac's windows (click one to open it here), installed apps to launch (type to search), per-app
+    pin/quit buttons, and a bar of pinned apps at the bottom. Stays open to pick more."""
 
     def __init__(self, app):
         super().__init__(application=app, title="Mac windows", default_width=560, default_height=640)
@@ -185,74 +223,106 @@ class Picker(Gtk.ApplicationWindow):
         header.pack_start(refresh)
         self.set_titlebar(header)
 
-        self.search = Gtk.SearchEntry(placeholder_text="Filter by app or title", margin_start=8, margin_end=8,
-                                      margin_top=8, margin_bottom=8)
+        self.search = Gtk.SearchEntry(placeholder_text="Filter windows, or type to find an app to launch",
+                                      margin_start=8, margin_end=8, margin_top=8, margin_bottom=8)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, activate_on_single_click=True)
         self.list.set_filter_func(self.matches)
-        self.list.connect("row-activated", lambda lb, row: RemoteWindow(app, row.win).present())
+        self.list.connect("row-activated", lambda lb, row: RemoteWindow(app, row.win).present() if row.win
+                          else launch_app(row.app))
         self.search.connect("search-changed", lambda *_: self.list.invalidate_filter())
         self.search.connect("activate", lambda *_: self.open_first())
+        self.pinned = Gtk.Box(spacing=6, margin_start=8, margin_end=8, margin_top=6, margin_bottom=6)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.append(self.search)
         box.append(Gtk.ScrolledWindow(child=self.list, vexpand=True))
+        box.append(Gtk.Separator())
+        box.append(Gtk.ScrolledWindow(child=self.pinned, vscrollbar_policy=Gtk.PolicyType.NEVER))
         self.set_child(box)
-        self.icons = {}  # app name -> Gdk.Texture, kept across refreshes
+        self.icons = {}         # app name -> Gdk.Texture, kept across refreshes
+        self.icon_widgets = {}  # app name -> Gtk.Images waiting for / showing that icon
         self.refresh()
 
     def refresh(self):
         self.list.remove_all()
+        self.icon_widgets.clear()
         wins = sorted((w for w in list_windows() if is_real_window(w)), key=lambda w: (w["app"].lower(), w["title"]))
+        with_windows = {w["app"] for w in wins}
         for w in wins:
-            label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
-            label.set_markup(f"<b>{GLib.markup_escape_text(w['app'])}</b>  {GLib.markup_escape_text(w['title'])}"
-                             + ("" if w["onscreen"] else "  <i>(hidden)</i>"))
-            icon = Gtk.Image(pixel_size=32, icon_name="application-x-executable")
-            if w["app"] in self.icons:
-                icon.set_from_paintable(self.icons[w["app"]])
-            row_box = Gtk.Box(spacing=10, margin_start=10, margin_end=12, margin_top=4, margin_bottom=4)
-            row_box.append(icon)
-            row_box.append(label)
-            row_box.append(self.shortcut_button(w["app"]))
-            row = Gtk.ListBoxRow(child=row_box)
-            row.win, row.icon = w, icon
-            self.list.append(row)
-        missing = {w["app"] for w in wins} - self.icons.keys()
-        threading.Thread(target=self.load_icons, args=(missing,), daemon=True).start()  # don't block the list
+            self.add_row(w["app"], w, f"<b>{GLib.markup_escape_text(w['app'])}</b>  {GLib.markup_escape_text(w['title'])}"
+, running=True)
+        for a in list_apps():  # shown only while searching: launching an app that has no window open
+            if a["name"] not in with_windows:
+                self.add_row(a["name"], None, f"<b>{GLib.markup_escape_text(a['name'])}</b>  <i>"
+                             + ("open a window" if a["running"] else "launch") + "</i>", running=a["running"])
 
-    def shortcut_button(self, app):
-        """Adds "<app> (Mac)" to the Linux app launcher, like --install."""
-        button = Gtk.Button(valign=Gtk.Align.CENTER, css_classes=["flat"])
+        while child := self.pinned.get_first_child():
+            self.pinned.remove(child)
+        for name in pinned_apps():
+            b = Gtk.Button(child=self.icon_for(name, 40), tooltip_text=f"{name} (Mac)", css_classes=["flat"])
+            b.connect("clicked", lambda _b, n=name: launch_app(n))
+            self.pinned.append(b)
+        self.pinned.get_parent().get_parent().set_visible(self.pinned.get_first_child() is not None)
 
-        def show_state():
-            done = os.path.exists(shortcut_path(app))
-            button.set_icon_name("object-select-symbolic" if done else "list-add-symbolic")
-            button.set_tooltip_text(f"{app} (Mac) is in the app launcher" if done else f"Add {app} (Mac) to the app launcher")
-            button.set_sensitive(not done)
+    def add_row(self, app, win, markup, running):
+        label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        label.set_markup(markup)
+        row_box = Gtk.Box(spacing=10, margin_start=10, margin_end=12, margin_top=4, margin_bottom=4)
+        row_box.append(self.icon_for(app, 32, load=win is not None))  # app rows load theirs once visible
+        row_box.append(label)
+        row_box.append(self.pin_button(app))
+        if running:
+            quit_ = Gtk.Button(icon_name="application-exit-symbolic", tooltip_text=f"Quit {app} on the Mac",
+                               valign=Gtk.Align.CENTER, css_classes=["flat"])
+            quit_.connect("clicked", lambda *_: self.quit_app(app))
+            row_box.append(quit_)
+        row = Gtk.ListBoxRow(child=row_box)
+        row.win, row.app = win, app
+        self.list.append(row)
 
-        def add(*_):
-            install_shortcut(app)
-            show_state()  # rows of the same app keep their old state until the next refresh; harmless
+    def icon_for(self, app, size, load=True):
+        img = Gtk.Image(pixel_size=size, icon_name="application-x-executable")
+        self.icon_widgets.setdefault(app, []).append(img)
+        if app in self.icons:
+            img.set_from_paintable(self.icons[app])
+        elif load:
+            self.want_icon(app)
+        return img
 
-        button.connect("clicked", add)
-        show_state()
-        return button
-
-    def load_icons(self, apps):
-        for app in apps:
-            if png := icon_png(app):
-                GLib.idle_add(self.set_icon, app, Gdk.Texture.new_from_bytes(GLib.Bytes.new(png)))
+    def want_icon(self, app):
+        if app not in self.icons:
+            self.icons[app] = None  # requested; a background fetch fills it in without blocking the list
+            threading.Thread(target=lambda: (png := icon_png(app)) and GLib.idle_add(
+                self.set_icon, app, Gdk.Texture.new_from_bytes(GLib.Bytes.new(png))), daemon=True).start()
 
     def set_icon(self, app, texture):
         self.icons[app] = texture
-        i = 0
-        while row := self.list.get_row_at_index(i):
-            if row.win["app"] == app:
-                row.icon.set_from_paintable(texture)
-            i += 1
+        for img in self.icon_widgets.get(app, []):
+            img.set_from_paintable(texture)
+
+    def pin_button(self, app):
+        """Pins/unpins the app: pinned apps get a launcher entry ("<app> (Mac)") and a spot in the bottom bar."""
+        pinned = os.path.exists(shortcut_path(app))
+        button = Gtk.Button(icon_name="starred-symbolic" if pinned else "non-starred-symbolic", valign=Gtk.Align.CENTER,
+                            css_classes=["flat"], tooltip_text=f"Unpin {app}" if pinned else
+                            f"Pin {app}: add it to the bottom bar and the app launcher")
+        button.connect("clicked", lambda *_: (uninstall_shortcut(app) if pinned else install_shortcut(app),
+                                              self.refresh()))
+        return button
+
+    def quit_app(self, app):
+        reply = connect(f"quit {app}").recv(4096).decode().strip()
+        if reply != "ok":
+            Gtk.AlertDialog(message=reply).show(self)
+        GLib.timeout_add(1500, lambda: self.refresh() and False)  # give it a moment to close its windows
 
     def matches(self, row):
         q = self.search.get_text().lower()
-        return q in row.win["app"].lower() or q in row.win["title"].lower()
+        if row.win:
+            return q in row.app.lower() or q in row.win["title"].lower()
+        if q and q in row.app.lower():
+            self.want_icon(row.app)
+            return True
+        return False
 
     def open_first(self):
         i = 0
@@ -396,6 +466,9 @@ class Popup:
         self.parent.overlay.remove_overlay(self.remote.picture)
 
 
+last_clipboard = None  # Linux clipboard text last put on the Mac (shared by all windows)
+
+
 class RemoteWindow(Gtk.ApplicationWindow):
     def __init__(self, app, info):
         super().__init__(application=app, title=f"{info['app']} — {info['title']}".rstrip(" —"))
@@ -440,15 +513,32 @@ class RemoteWindow(Gtk.ApplicationWindow):
             (self.held_mods.add if down else self.held_mods.discard)(name)
             self.send(t="key", code=MODIFIERS[name], down=down)
             return True
+        if down and name in ("v", "V") and self.held_mods & {"Control_L", "Control_R"}:
+            self.share_clipboard()  # before the Cmd+V itself, on the same ordered connection
         shortcut = self.held_mods - {"Shift_L", "Shift_R"}
         if ch and ch.isprintable() and not shortcut:
             if down:
-                self.send(t="text", s=ch)  # layout-independent typing, accents and all
+                # the text keeps typing layout-independent (accents and all); the key code is for apps that
+                # react to keys rather than text, like Space opening Quick Look
+                self.send(t="text", s=ch, code=CHARS.get(ch.lower(), 0))
             return True
         code = mac_keycode(name, chr(Gdk.keyval_to_unicode(Gdk.keyval_to_lower(keyval))) if ch else None)
         if code is not None:
             self.send(t="key", code=code, down=down)
         return True
+
+    def share_clipboard(self):
+        """Puts the Linux clipboard's text on the Mac's, but only if it changed since we last sent it, so
+        something copied on the Mac meanwhile isn't overwritten.
+        shortcut: text only; images/files would need MIME types on both sides."""
+        global last_clipboard
+        try:
+            text = subprocess.run(["wl-paste", "-n", "-t", "text"], capture_output=True, text=True, timeout=1).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        if text and text != last_clipboard:
+            last_clipboard = text
+            self.send(t="clipboard", s=text)
 
     def release_mods(self):
         """Never leave Cmd/Shift stuck down on the Mac when this window loses focus."""
@@ -500,7 +590,7 @@ def main():
     if args == ["--list"]:
         for w in list_windows():
             if is_real_window(w):
-                print(f"{w['id']:>7}  {w['app']:<20} {w['title'][:60]}{'' if w['onscreen'] else '  (hidden)'}")
+                print(f"{w['id']:>7}  {w['app']:<20} {w['title'][:60]}")
         return
     if len(args) == 2 and args[0] == "--app":
         picked = find_or_launch(args[1])

@@ -11,12 +11,20 @@ Replies with one JSON line, then closes:
 
     [{"id":1234,"pid":567,"app":"TextEdit","title":"Untitled","x":100,"y":80,"w":800,"h":600,"onscreen":true,"scale":2}, ...]
 
+`regular` is false for helper processes that have windows but no Dock icon, such as AutoFill or save panels.
+
 `scale` is the display's pixels per point. The video's pixel size divided by `scale` gives the window's size in points.
 
 `x, y, w, h` are in points, in global Mac screen coordinates (top-left origin). These are layer-0 (normal app) windows only.
 
 ## `open <app name>`
 Launches the app the way `open -a` does. If the app is already running, it reopens the app's main window. Replies `ok` or `error: ...`, then closes. New windows show up in `list` a moment later.
+
+## `apps`
+Replies with one JSON line listing installed and running apps, then closes: `[{"name":"Messages","running":true}, ...]`. A name is what `open` and `icon` take.
+
+## `quit <app name>`
+Asks the running app to quit, the way Cmd+Q does. The app may still ask to save documents. Replies `ok` or `error: ...`.
 
 ## `icon <app name>`
 Replies with the app's icon as a 256×256 PNG, or with `error: ...`, then closes.
@@ -43,7 +51,8 @@ The client sends JSON lines. Coordinates are points relative to the window's top
 | `{"t":"up","x":..,"y":..,"b":0,"n":1}` | Button up. |
 | `{"t":"scroll","x":..,"y":..,"dx":0,"dy":-40}` | Pixel scroll at that point. |
 | `{"t":"key","code":0,"down":true}` | macOS virtual keycode (kVK_*). Modifier keys (55 Cmd, 56 Shift, 58 Opt, 59 Ctrl, ...) are tracked and applied to later events. |
-| `{"t":"text","s":"hello 👋"}` | Types a Unicode string, independent of the Mac's keyboard layout. |
+| `{"t":"text","s":"j","code":38}` | Types a Unicode string, independent of the Mac's keyboard layout. The optional `code` (kVK_*) is the key it came from, for apps that react to keys rather than text, such as Space for Quick Look. |
+| `{"t":"clipboard","s":"https://..."}` | Puts text on the Mac's clipboard. The Linux client sends it just before a Cmd+V, and only if the text has changed. |
 | `{"t":"resize","w":800,"h":600}` | Resizes the Mac window, in points. The stream follows within about 0.2 s. |
 
 The agent also writes events back on the input connection, as JSON lines. They report the window's menus, dropdowns, popovers and tooltips, which macOS draws as separate windows:
