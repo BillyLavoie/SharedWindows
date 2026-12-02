@@ -15,6 +15,12 @@ Replies with one JSON line, then closes:
 
 `x, y, w, h` are in points, in global Mac screen coordinates (top-left origin). These are layer-0 (normal app) windows only.
 
+## `open <app name>`
+Launches the app the way `open -a` does. If the app is already running, it reopens the app's main window. Replies `ok` or `error: ...`, then closes. New windows show up in `list` a moment later.
+
+## `icon <app name>`
+Replies with the app's icon as a 256×256 PNG, or with `error: ...`, then closes.
+
 ## `stream <id>`
 The agent sends raw **HEVC (H.265) Annex B** (no framing) until either side closes. Details:
 - It starts with a keyframe and repeats VPS/SPS/PPS on every keyframe.

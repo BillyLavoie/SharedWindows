@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import CoreGraphics
 
 func startServer(port: UInt16) {
@@ -83,6 +83,17 @@ func handle(_ c: Conn) {
     switch (parts.first, id) {
     case ("list", _):
         c.write(Data((listWindowsJSON() + "\n").utf8))
+    case ("icon", _) where first.count > 5:
+        let name = String(first.dropFirst(5))
+        if let png = appIconPNG(name) { c.write(png) } else { c.write(Data("error: no Mac app named \(name)\n".utf8)) }
+    case ("open", _) where first.count > 5:
+        // launch (or, if running, reopen the main window of) an app by name, like `open -a Messages`
+        let name = String(first.dropFirst(5))
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-a", name] // argument array, no shell: the name is never interpreted
+        do { try p.run(); p.waitUntilExit() } catch { log("open \(name): \(error)") }
+        c.write(Data((p.terminationStatus == 0 ? "ok\n" : "error: no Mac app named \(name)\n").utf8))
     case ("stream", let id?):
         let s = WindowStream(windowID: id, parentID: parent, conn: c)
         s.start()
@@ -94,8 +105,27 @@ func handle(_ c: Conn) {
         while let line = c.readLine() { target.handle(line) }
         target.done = true
     default:
-        c.write(Data("error: expected `list`, `stream <id>` or `input <id>`\n".utf8))
+        c.write(Data("error: expected `list`, `open <app>`, `icon <app>`, `stream <id>` or `input <id>`\n".utf8))
     }
+}
+
+/// The app's icon as a 256x256 PNG. Finds the app by its display name, running or installed.
+func appIconPNG(_ name: String) -> Data? {
+    let running = NSWorkspace.shared.runningApplications.first { $0.localizedName?.lowercased() == name.lowercased() }
+    let fm = FileManager.default
+    let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
+                fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+    guard let path = running?.bundleURL?.path
+            ?? dirs.map({ "\($0)/\(name).app" }).first(where: { fm.fileExists(atPath: $0) }) else { return nil }
+    let icon = NSWorkspace.shared.icon(forFile: path)
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256, bitsPerSample: 8,
+                                     samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                     bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    icon.draw(in: NSRect(x: 0, y: 0, width: 256, height: 256))
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.representation(using: .png, properties: [:])
 }
 
 func windowInfo(_ id: CGWindowID) -> [String: Any]? {
@@ -108,9 +138,37 @@ func windowBounds(_ id: CGWindowID) -> CGRect? {
     return CGRect(dictionaryRepresentation: b as! CFDictionary)
 }
 
-/// The part of a popup (menu) that lies over its parent window, in global coordinates.
+/// The visible menu inside a popup window, whose bounds carry wide transparent shadow margins; nil if not a menu.
+func menuFrame(_ popup: CGWindowID, _ b: CGRect) -> CGRect? {
+    guard let pid = windowPID(popup) else { return nil }
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(b.midX), Float(b.midY), &hit) == .success,
+          var e = hit else { return nil }
+    for _ in 0..<8 { // from the item under the popup's center up to its AXMenu
+        var role: CFTypeRef?
+        AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &role)
+        if (role as? String) == kAXMenuRole {
+            var pos: CFTypeRef?, size: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(e, kAXPositionAttribute as CFString, &pos) == .success,
+                  AXUIElementCopyAttributeValue(e, kAXSizeAttribute as CFString, &size) == .success else { return nil }
+            var p = CGPoint.zero, s = CGSize.zero
+            AXValueGetValue(pos as! AXValue, .cgPoint, &p)
+            AXValueGetValue(size as! AXValue, .cgSize, &s)
+            return CGRect(origin: p, size: s)
+        }
+        var parent: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(e, kAXParentAttribute as CFString, &parent) == .success, let next = parent
+        else { return nil }
+        e = next as! AXUIElement
+    }
+    return nil
+}
+
+/// The part of a popup (menu) that lies over its parent window, in global coordinates. For menus, only the
+/// menu itself: its margins would show the window beneath from a second, out-of-sync stream (e.g. animated backgrounds).
 func popupRect(_ popup: CGWindowID, over parent: CGWindowID?) -> CGRect? {
-    guard let b = windowBounds(popup) else { return nil }
+    guard var b = windowBounds(popup) else { return nil }
+    if let m = menuFrame(popup, b) { b = b.intersection(m) }
     guard let parent else { return b }
     guard let p = windowBounds(parent) else { return nil }
     let r = b.intersection(p)

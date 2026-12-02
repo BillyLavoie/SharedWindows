@@ -196,7 +196,9 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: 12_000_000 as CFNumber)
+        // ~3 bits per pixel per second: a 5K window gets ~33 Mbps so animated content stays sharp; LAN-friendly cap
+        let bitrate = min(40_000_000, max(8_000_000, w * h * 3))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 10 as CFNumber)
         session = s; encW = w; encH = h; forceKey = true
         log("stream \(windowID): encoder \(w)x\(h)")

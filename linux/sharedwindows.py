@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Show Mac windows as native Linux windows and control them. Talks to the Mac agent (see mac/PROTOCOL.md).
 
-    sharedwindows.py                  list the Mac's windows
-    sharedwindows.py Messages 6044    open every window whose id, app or title matches
+    sharedwindows.py                    pick Mac windows from a list
+    sharedwindows.py --app Messages     open the app's windows; launch it on the Mac first if it has none
+    sharedwindows.py --install Messages add "Messages (Mac)" to the Linux app launcher (runs --app Messages)
+    sharedwindows.py --list             print the Mac's windows
+    sharedwindows.py Messages 6044      open every window whose id, app or title matches
 """
-import json, os, socket, subprocess, sys, threading, time
+import json, os, re, socket, subprocess, sys, threading, time
 
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gst", "1.0")
-from gi.repository import Gdk, GLib, Gst, Gtk
+from gi.repository import Gdk, GLib, Gst, Gtk, Pango
 
 HOST = os.environ.get("SW_SSH_HOST", "mbp")
 PORT = 7878
@@ -55,6 +58,13 @@ def selftest():
     assert mac_keycode("v", "v") == 9 and mac_keycode("b", "b") == 11 and mac_keycode("slash", "/") == 44
     assert mac_keycode("grave", "`") == 50 and mac_keycode("q", "q") == 12 and mac_keycode("m", "m") == 46
     assert fit(200, 100, 100, 100) == (1.0, 50.0, 0.0)
+    assert app_id("Visual Studio Code") == "sharedwindows.visual_studio_code" and app_id("1Password") == "sharedwindows._1password"
+    assert desktop_quote('a "b" $c') == '"a \\"b\\" \\$c"' and slug("Visual Studio Code") == "visual-studio-code"
+    assert [w["id"] for w in app_windows("messages", [
+        {"id": 1, "app": "Messages", "w": 800, "h": 600, "onscreen": True},
+        {"id": 2, "app": "Messages", "w": 20, "h": 20, "onscreen": True},     # helper window: too small
+        {"id": 3, "app": "Messages", "w": 800, "h": 600, "onscreen": False},  # other Space: only if none on screen
+        {"id": 4, "app": "Mail", "w": 800, "h": 600, "onscreen": True}])] == [1]
     print("selftest ok")
 
 
@@ -83,6 +93,173 @@ def list_windows():
     while chunk := s.recv(65536):
         data += chunk
     return json.loads(data)
+
+
+def is_real_window(w):
+    return w["w"] >= 100 and w["h"] >= 60  # skips apps' tiny helper/utility windows
+
+
+def app_windows(name, wins):
+    """An app's windows, preferring the ones on screen (others sit on another Space or are minimized)."""
+    mine = [w for w in wins if w["app"].lower() == name.lower() and is_real_window(w)]
+    return [w for w in mine if w["onscreen"]] or mine
+
+
+def find_or_launch(name):
+    wins = app_windows(name, list_windows())
+    if wins:
+        return wins
+    reply = connect(f"open {name}").recv(4096).decode().strip()
+    if reply != "ok":
+        sys.exit(reply)
+    for _ in range(75):  # launching an app can take a few seconds
+        time.sleep(0.2)
+        if wins := app_windows(name, list_windows()):
+            return wins
+    sys.exit(f"{name} opened on the Mac but showed no window")
+
+
+def slug(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def app_id(name):
+    """GApplication id for an app's launcher: one running instance per Mac app, also the Wayland app_id."""
+    s = slug(name).replace("-", "_")
+    return f"sharedwindows.{'_' if s[:1].isdigit() else ''}{s or 'app'}"
+
+
+def desktop_quote(arg):
+    """Quote one Exec= argument per the Desktop Entry spec."""
+    return '"' + re.sub(r'(["`$\\])', r"\\\1", arg) + '"'
+
+
+def icon_png(name):
+    """The Mac app's icon as PNG bytes, or None if the Mac doesn't know the app."""
+    s, data = connect(f"icon {name}"), b""
+    while chunk := s.recv(65536):
+        data += chunk
+    return data if data.startswith(b"\x89PNG") else None
+
+
+def fetch_icon(name):
+    """Saves the Mac app's icon and returns its icon name, or None if the Mac doesn't know the app."""
+    data = icon_png(name)
+    if not data:
+        print(f"no icon for {name}")
+        return None
+    # in the user's icon theme, used by name: many launchers (e.g. Quickshell-based ones) ignore Icon= file paths
+    path = os.path.expanduser(f"~/.local/share/icons/hicolor/256x256/apps/{app_id(name)}.png")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    return app_id(name)
+
+
+def shortcut_path(name):
+    return os.path.expanduser(f"~/.local/share/applications/{app_id(name)}.desktop")
+
+
+def install_shortcut(name):
+    ensure_tunnel()
+    icon = fetch_icon(name) or "computer"
+    path = shortcut_path(name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    exec_line = " ".join(map(desktop_quote, [sys.executable, os.path.abspath(__file__), "--app", name]))
+    with open(path, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\n"
+                f"Name={name} (Mac)\nComment={name} from the Mac, via SharedWindows\n"
+                f"Exec={exec_line}\nIcon={icon}\nTerminal=false\n"
+                f"StartupWMClass={app_id(name)}\n")
+    print(f"installed {path}")
+
+
+class Picker(Gtk.ApplicationWindow):
+    """Lists the Mac's windows; click (or Enter on) one to open it here. Stays open to pick more."""
+
+    def __init__(self, app):
+        super().__init__(application=app, title="Mac windows", default_width=560, default_height=640)
+        header = Gtk.HeaderBar()
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
+        refresh.connect("clicked", lambda *_: self.refresh())
+        header.pack_start(refresh)
+        self.set_titlebar(header)
+
+        self.search = Gtk.SearchEntry(placeholder_text="Filter by app or title", margin_start=8, margin_end=8,
+                                      margin_top=8, margin_bottom=8)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, activate_on_single_click=True)
+        self.list.set_filter_func(self.matches)
+        self.list.connect("row-activated", lambda lb, row: RemoteWindow(app, row.win).present())
+        self.search.connect("search-changed", lambda *_: self.list.invalidate_filter())
+        self.search.connect("activate", lambda *_: self.open_first())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(self.search)
+        box.append(Gtk.ScrolledWindow(child=self.list, vexpand=True))
+        self.set_child(box)
+        self.icons = {}  # app name -> Gdk.Texture, kept across refreshes
+        self.refresh()
+
+    def refresh(self):
+        self.list.remove_all()
+        wins = sorted((w for w in list_windows() if is_real_window(w)), key=lambda w: (w["app"].lower(), w["title"]))
+        for w in wins:
+            label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            label.set_markup(f"<b>{GLib.markup_escape_text(w['app'])}</b>  {GLib.markup_escape_text(w['title'])}"
+                             + ("" if w["onscreen"] else "  <i>(hidden)</i>"))
+            icon = Gtk.Image(pixel_size=32, icon_name="application-x-executable")
+            if w["app"] in self.icons:
+                icon.set_from_paintable(self.icons[w["app"]])
+            row_box = Gtk.Box(spacing=10, margin_start=10, margin_end=12, margin_top=4, margin_bottom=4)
+            row_box.append(icon)
+            row_box.append(label)
+            row_box.append(self.shortcut_button(w["app"]))
+            row = Gtk.ListBoxRow(child=row_box)
+            row.win, row.icon = w, icon
+            self.list.append(row)
+        missing = {w["app"] for w in wins} - self.icons.keys()
+        threading.Thread(target=self.load_icons, args=(missing,), daemon=True).start()  # don't block the list
+
+    def shortcut_button(self, app):
+        """Adds "<app> (Mac)" to the Linux app launcher, like --install."""
+        button = Gtk.Button(valign=Gtk.Align.CENTER, css_classes=["flat"])
+
+        def show_state():
+            done = os.path.exists(shortcut_path(app))
+            button.set_icon_name("object-select-symbolic" if done else "list-add-symbolic")
+            button.set_tooltip_text(f"{app} (Mac) is in the app launcher" if done else f"Add {app} (Mac) to the app launcher")
+            button.set_sensitive(not done)
+
+        def add(*_):
+            install_shortcut(app)
+            show_state()  # rows of the same app keep their old state until the next refresh; harmless
+
+        button.connect("clicked", add)
+        show_state()
+        return button
+
+    def load_icons(self, apps):
+        for app in apps:
+            if png := icon_png(app):
+                GLib.idle_add(self.set_icon, app, Gdk.Texture.new_from_bytes(GLib.Bytes.new(png)))
+
+    def set_icon(self, app, texture):
+        self.icons[app] = texture
+        i = 0
+        while row := self.list.get_row_at_index(i):
+            if row.win["app"] == app:
+                row.icon.set_from_paintable(texture)
+            i += 1
+
+    def matches(self, row):
+        q = self.search.get_text().lower()
+        return q in row.win["app"].lower() or q in row.win["title"].lower()
+
+    def open_first(self):
+        i = 0
+        while row := self.list.get_row_at_index(i):
+            if row.get_child_visible():  # the filter hides rows by making them child-invisible
+                return row.activate()
+            i += 1
 
 
 class Remote:
@@ -309,24 +486,39 @@ class RemoteWindow(Gtk.ApplicationWindow):
 
 
 def main():
-    if "--selftest" in sys.argv:
+    args = sys.argv[1:]
+    if args == ["--selftest"]:
         return selftest()
+    if len(args) == 2 and args[0] == "--install":
+        return install_shortcut(args[1])
+    app = Gtk.Application(application_id=app_id(args[1]) if len(args) == 2 and args[0] == "--app" else None)
+    app.register(None)
+    if app.get_is_remote():  # this app is already open here: bring its window forward instead of a second view
+        return app.run([])  # forwards "activate" to the running instance and exits cleanly
     ensure_tunnel()
-    wins = [w for w in list_windows() if w["onscreen"] or len(sys.argv) > 1]
-    if len(sys.argv) == 1:
-        for w in wins:
-            print(f"{w['id']:>7}  {w['app']:<20} {w['title'][:60]}")
+    picked = None  # None = show the picker
+    if args == ["--list"]:
+        for w in list_windows():
+            if is_real_window(w):
+                print(f"{w['id']:>7}  {w['app']:<20} {w['title'][:60]}{'' if w['onscreen'] else '  (hidden)'}")
         return
-    terms = [a.lower() for a in sys.argv[1:]]
-    picked = [w for w in wins if any(t == str(w["id"]) or t in w["app"].lower() or t in w["title"].lower() for t in terms)]
-    if not picked:
-        sys.exit("no matching Mac window; run without arguments to list them")
+    if len(args) == 2 and args[0] == "--app":
+        picked = find_or_launch(args[1])
+    elif args:
+        terms = [a.lower() for a in args]
+        picked = [w for w in list_windows() if is_real_window(w) and any(
+            t == str(w["id"]) or t in w["app"].lower() or t in w["title"].lower() for t in terms)]
+        if not picked:
+            sys.exit("no matching Mac window; run with --list to see them")
 
     Gst.init(None)
-    app = Gtk.Application(application_id=None)
 
     def activate(a):
-        for w in picked:
+        if a.get_windows():  # launched again: show what's already open
+            return a.get_windows()[0].present()
+        if picked is None:
+            Picker(a).present()
+        for w in picked or []:
             RemoteWindow(a, w).present()
     app.connect("activate", activate)
     app.run([])

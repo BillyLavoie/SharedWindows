@@ -112,8 +112,8 @@ final class InputTarget {
                               let bd = w[kCGWindowBounds as String],
                               let b = CGRect(dictionaryRepresentation: bd as! CFDictionary),
                               b.width > 1, b.height > 1 else { continue }
-                        let r = b.intersection(parent) // only what lies over this window is shown
-                        if r.width > 1, r.height > 1 { now[id] = r.offsetBy(dx: -parent.minX, dy: -parent.minY) }
+                        // only what lies over this window, trimmed to the menu itself; same rect the stream captures
+                        if let r = popupRect(id, over: windowID) { now[id] = r.offsetBy(dx: -parent.minX, dy: -parent.minY) }
                     }
                 }
                 var events: [[String: Any]] = []
