@@ -75,22 +75,30 @@ func visibleFrame(containing b: CGRect) -> CGRect? {
     }
 }
 
-/// pasteboard changeCount right after a paste from Linux was put on the Mac clipboard
-private var fromLinuxCount = -1
+func axWindowElement(_ windowID: CGWindowID) -> AXUIElement? {
+    guard let pid = windowPID(windowID) else { return nil }
+    var v: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &v) == .success,
+          let wins = v as? [AXUIElement] else { return nil }
+    return wins.first { var id: CGWindowID = 0; return _AXUIElementGetWindow($0, &id) == .success && id == windowID }
+}
 
-/// Text newly copied on the Mac, to send to Linux; nil if nothing changed, it came from Linux, or it isn't
-/// plain text. Never items password managers mark as concealed or transient (nspasteboard.org convention).
-func macClipboardChange(since count: inout Int) -> String? {
-    DispatchQueue.main.sync {
-        let pb = NSPasteboard.general
-        guard pb.changeCount != count else { return nil }
-        count = pb.changeCount
-        let types = Set((pb.types ?? []).map(\.rawValue))
-        guard count != fromLinuxCount,
-              types.isDisjoint(with: ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"])
-        else { return nil }
-        return pb.string(forType: .string)
+/// Whether a new window of a shared app should open on Linux: real windows and dialogs (Settings, Get Info,
+/// alerts) do; floating helper panels don't: they're part of the main window's video already. The Writing Tools
+/// panel calls itself a dialog, but unlike real ones it has no title, no close button and isn't modal.
+func isStandaloneWindow(_ id: CGWindowID) -> Bool {
+    guard let w = axWindowElement(id) else { return false }
+    func attr(_ name: String) -> CFTypeRef? {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(w, name as CFString, &v) == .success ? v : nil
     }
+    let sr = attr(kAXSubroleAttribute) as? String ?? ""
+    let title = attr(kAXTitleAttribute) as? String ?? ""
+    let hasClose = attr(kAXCloseButtonAttribute) != nil
+    let ok = (sr == kAXDialogSubrole && (hasClose || !title.isEmpty || attr(kAXModalAttribute) as? Bool == true))
+        || (sr == kAXStandardWindowSubrole && hasClose && !title.isEmpty)
+    if !ok { log("window \(id): not opened on Linux (subrole \(sr), title \"\(title)\", close button \(hasClose))") }
+    return ok
 }
 
 /// Replays client input onto one window.
@@ -148,7 +156,7 @@ final class InputTarget {
                                    "pw": parentSize.width, "ph": parentSize.height]) // the window's size, to place it by
                 }
                 for id in known.keys where now[id] == nil { events.append(["t": "popup_closed", "id": id]) }
-                if let text = macClipboardChange(since: &clipboardCount) { events.append(["t": "clipboard", "s": text]) }
+                if let clip = Clipboard.read(since: &clipboardCount) { events.append(clip) }
                 // new windows of the app (Get Info, Settings, dialogs...): the client opens them too, centred on this
                 // one; every ~0.3 s, since listing all windows costs more than the popup check
                 tick += 1
@@ -159,7 +167,7 @@ final class InputTarget {
                     }
                     let ids = mine.compactMap { ($0["id"] as? NSNumber)?.uint32Value }
                     if let seen = seenWindows {
-                        for (e, id) in zip(mine, ids) where !seen.contains(id) {
+                        for (e, id) in zip(mine, ids) where !seen.contains(id) && isStandaloneWindow(id) {
                             events.append(e.merging(["t": "window"]) { $1 })
                             reported.insert(id)
                         }
@@ -245,12 +253,7 @@ final class InputTarget {
                 }
             }
         case "clipboard":
-            let text = m["s"] as? String ?? ""
-            DispatchQueue.main.sync {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-                fromLinuxCount = NSPasteboard.general.changeCount // don't send it straight back
-            }
+            Clipboard.write(m)
         case "resize":
             // ask Defi's live state: a window can be left floating (e.g. the agent restarted mid-share)
             if defiAvailable && defiIsTiled(windowID) {
@@ -282,13 +285,7 @@ final class InputTarget {
         }
     }
 
-    private func axWindow() -> AXUIElement? {
-        guard let pid = windowPID(windowID) else { return nil }
-        var v: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &v) == .success,
-              let wins = v as? [AXUIElement] else { return nil }
-        return wins.first { var id: CGWindowID = 0; return _AXUIElementGetWindow($0, &id) == .success && id == windowID }
-    }
+    private func axWindow() -> AXUIElement? { axWindowElement(windowID) }
 
     /// Defi animates the window into view; a click posted mid-slide would land beside its target.
     private func waitUntilStill() {

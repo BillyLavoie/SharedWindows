@@ -7,7 +7,7 @@
     sharedwindows.py --list             print the Mac's windows
     sharedwindows.py Messages 6044      open every window whose id, app or title matches
 """
-import json, os, re, socket, subprocess, sys, threading, time
+import base64, hashlib, json, os, re, shutil, socket, subprocess, sys, threading, time
 
 import gi
 gi.require_version("Gtk", "4.0")
@@ -81,6 +81,7 @@ def selftest():
     assert not is_real_window({"regular": False, "w": 800, "h": 600, "onscreen": True})
     assert is_real_window({"w": 800, "h": 600, "onscreen": True})
     assert same_app("BambuStudio", "Bambu Studio") and not same_app("Mail", "Messages")
+    assert clip_digest({"text/html": "x"}, []) != clip_digest({"text/plain;charset=utf-8": "x"}, [])
     assert desktop_quote('a "b" $c') == '"a \\"b\\" \\$c"' and slug("Visual Studio Code") == "visual-studio-code"
     assert [w["id"] for w in app_windows("messages", [
         {"id": 1, "app": "Messages", "w": 800, "h": 600, "onscreen": True},
@@ -517,20 +518,91 @@ class Popup:
         self.parent.overlay.remove_overlay(self.remote.picture)
 
 
-last_clipboard = None  # Linux clipboard text last put on the Mac (shared by all windows)
+last_clipboard = None  # digest of the clipboard that last went either way (shared by all windows)
 open_windows = {}  # Mac window id -> RemoteWindow, so a window reported twice opens once
 
 
-def copy_from_mac(text):
-    """Puts text copied on the Mac on the Linux clipboard (every shared window reports it: set it once).
-    wl-copy keeps serving it after our windows close, unlike a GTK-owned clipboard."""
-    global last_clipboard
-    if text != last_clipboard:
-        last_clipboard = text  # the Mac already has it: the next Ctrl+V needn't send it back
-        try:
-            subprocess.run(["wl-copy"], input=text, text=True, timeout=2)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            print(f"couldn't set the Linux clipboard: {e}", file=sys.stderr)
+CLIP_DIR = os.path.expanduser("~/.cache/sharedwindows/clipboard")
+MAX_FILE_BYTES = 64 << 20  # per copy, as on the Mac
+TEXT_MIMES = ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT")
+mac_clip_fallback = None  # (mime, bytes) to hand to wl-copy if we exit while owning the clipboard
+
+
+def clip_digest(items, files):
+    return hashlib.sha1(json.dumps([items, files], sort_keys=True).encode()).hexdigest()
+
+
+def clipboard_from_mac(ev):
+    """Puts what was copied on the Mac on the Linux clipboard, in every format it came in: text, rich text,
+    images, files (saved under CLIP_DIR and offered as file URIs, as file managers do)."""
+    global last_clipboard, mac_clip_fallback
+    items, files = ev.get("items", {}), ev.get("files", [])
+    digest = clip_digest(items, files)
+    if digest == last_clipboard:  # every shared window reports the same copy: set it once
+        return
+    last_clipboard = digest  # the Mac already has it: the next Ctrl+V needn't send it back
+    data = {mime: base64.b64decode(b) for mime, b in items.items()}
+    offer = []
+    if files:
+        shutil.rmtree(CLIP_DIR, ignore_errors=True)
+        os.makedirs(CLIP_DIR)
+        uris = []
+        for f in files:
+            name = os.path.basename(f["name"])  # never a path from the other side
+            if name not in ("", ".", ".."):
+                with open(os.path.join(CLIP_DIR, name), "wb") as out:
+                    out.write(base64.b64decode(f["data"]))
+                uris.append(GLib.filename_to_uri(os.path.join(CLIP_DIR, name)))
+        offer += [("text/uri-list", ("\r\n".join(uris) + "\r\n").encode()),
+                  ("x-special/gnome-copied-files", ("copy\n" + "\n".join(uris)).encode())]
+    if text := data.pop("text/plain;charset=utf-8", None):
+        offer += [(mime, text) for mime in TEXT_MIMES]
+    offer += list(data.items())
+    if not offer:
+        return
+    # the one format that matters most, for when only one can be offered
+    mime_order = ("text/uri-list", "image/png", "text/plain;charset=utf-8", "text/html", "text/rtf")
+    mac_clip_fallback = min(offer, key=lambda o: mime_order.index(o[0]) if o[0] in mime_order else len(mime_order))
+    if any(w.is_active() for w in open_windows.values()):
+        # Wayland lets only the focused app set the clipboard; GTK can then offer every format
+        Gdk.Display.get_default().get_clipboard().set_content(Gdk.ContentProvider.new_union(
+            [Gdk.ContentProvider.new_for_bytes(mime, GLib.Bytes.new(b)) for mime, b in offer]))
+    else:
+        # copied with none of our windows focused (e.g. at the Mac itself): wl-copy needs no focus, one format
+        mime, b = mac_clip_fallback
+        subprocess.run(["wl-copy", "-t", mime], input=b, timeout=2, check=False)
+        mac_clip_fallback = None  # wl-copy holds it, nothing to hand off
+
+
+def handoff_clipboard(*_):
+    """Our process serves the clipboard it set; when it exits, hand the main format to wl-copy so it survives."""
+    if mac_clip_fallback and Gdk.Display.get_default().get_clipboard().is_local():
+        mime, data = mac_clip_fallback
+        subprocess.run(["wl-copy", "-t", mime], input=data, timeout=2, check=False)
+
+
+def wl_paste(mime):
+    return subprocess.run(["wl-paste", "-n", "-t", mime], capture_output=True, timeout=2).stdout
+
+
+def clipboard_for_mac():
+    """The Linux clipboard as a `clipboard` message's items and files: text, rich text, a PNG image, and local
+    files copied in a file manager (up to MAX_FILE_BYTES in all)."""
+    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2).stdout.split()
+    items, files, total = {}, [], 0
+    if "text/uri-list" in types:
+        for uri in wl_paste("text/uri-list").decode(errors="replace").split():
+            path = GLib.filename_from_uri(uri)[0] if uri.startswith("file://") else None
+            if path and os.path.isfile(path) and total + os.path.getsize(path) <= MAX_FILE_BYTES:
+                total += os.path.getsize(path)
+                with open(path, "rb") as f:
+                    files.append({"name": os.path.basename(path), "data": base64.b64encode(f.read()).decode()})
+    for mime in ("image/png", "text/html", "text/rtf"):
+        if mime in types:
+            items[mime] = base64.b64encode(wl_paste(mime)).decode()
+    if text_mime := next((m for m in TEXT_MIMES if m in types), None):
+        items["text/plain;charset=utf-8"] = base64.b64encode(wl_paste(text_mime)).decode()
+    return items, files
 
 
 class RemoteWindow(Gtk.ApplicationWindow):
@@ -588,7 +660,7 @@ class RemoteWindow(Gtk.ApplicationWindow):
         elif ev.get("t") == "window_closed" and (w := open_windows.get(ev["id"])):
             w.close()
         elif ev.get("t") == "clipboard":
-            copy_from_mac(ev["s"])
+            clipboard_from_mac(ev)
         return GLib.SOURCE_REMOVE
 
     def key(self, keyval, down):
@@ -613,17 +685,18 @@ class RemoteWindow(Gtk.ApplicationWindow):
         return True
 
     def share_clipboard(self):
-        """Puts the Linux clipboard's text on the Mac's, but only if it changed since we last sent it, so
-        something copied on the Mac meanwhile isn't overwritten.
-        shortcut: text only; images/files would need MIME types on both sides."""
+        """Puts the Linux clipboard on the Mac's, but only if it changed since it last went either way, so
+        something copied on the Mac meanwhile isn't overwritten."""
         global last_clipboard
+        if Gdk.Display.get_default().get_clipboard().is_local():
+            return  # it's what the Mac copied (we set it): the Mac already has it
         try:
-            text = subprocess.run(["wl-paste", "-n", "-t", "text"], capture_output=True, text=True, timeout=1).stdout
-        except (OSError, subprocess.TimeoutExpired):
+            items, files = clipboard_for_mac()
+        except (OSError, subprocess.TimeoutExpired, GLib.Error):
             return
-        if text and text != last_clipboard:
-            last_clipboard = text
-            self.send(t="clipboard", s=text)
+        if (items or files) and clip_digest(items, files) != last_clipboard:
+            last_clipboard = clip_digest(items, files)
+            self.send(t="clipboard", items=items, files=files)
 
     def release_mods(self):
         """Never leave Cmd/Shift stuck down on the Mac when this window loses focus."""
@@ -742,6 +815,7 @@ def main():
         a.release()  # with no window opened, this ends the app
 
     app.connect("activate", activate)
+    app.connect("shutdown", handoff_clipboard)
     app.run([])
 
 

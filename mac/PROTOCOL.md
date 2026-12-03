@@ -52,7 +52,7 @@ The client sends JSON lines. `x`/`y` are **fractions** (0–1) of the window, fr
 | `{"t":"scroll","x":..,"y":..,"dx":0,"dy":-40}` | Pixel scroll at that point. |
 | `{"t":"key","code":0,"down":true}` | macOS virtual keycode (kVK_*). Modifier keys (55 Cmd, 56 Shift, 58 Opt, 59 Ctrl, ...) are tracked and applied to later events. |
 | `{"t":"text","s":"j","code":38}` | Types a Unicode string, independent of the Mac's keyboard layout. The optional `code` (kVK_*) is the key it came from, for apps that react to keys rather than text, such as Space for Quick Look. |
-| `{"t":"clipboard","s":"https://..."}` | Puts text on the Mac's clipboard. The Linux client sends it just before a Cmd+V, and only if the text has changed. |
+| `{"t":"clipboard","items":{"text/plain;charset=utf-8":"<base64>","text/html":"…","text/rtf":"…","image/png":"…"},"files":[{"name":"a.pdf","data":"<base64>"}]}` | Puts this on the Mac clipboard in every format given. Files are saved in a cache folder and copied as file URLs, like Finder does. The Linux client sends it just before a Cmd+V, and only if the clipboard has changed. |
 | `{"t":"resize","w":800,"h":600}` | Resizes the Mac window, in points. The stream follows within about 0.2 s. |
 
 The agent also writes events back on the input connection, as JSON lines. They report the window's menus, dropdowns, popovers and tooltips, which macOS draws as separate windows:
@@ -60,9 +60,9 @@ The agent also writes events back on the input connection, as JSON lines. They r
     {"t":"popup","id":5678,"x":300,"y":120,"w":371,"h":595,"pw":1000,"ph":800}   appeared or moved (points, relative to this window; pw/ph = this window's size)
     {"t":"popup_closed","id":5678}
 
-When text is copied on the Mac while a window is shared, the agent sends it so the client can put it on its own clipboard. Text that came from the client, and items password managers mark as concealed or transient, are never sent:
+When something is copied on the Mac while a window is shared, the agent sends it so the client can put it on its own clipboard. Text that came from the client, and items password managers mark as concealed or transient, are never sent:
 
-    {"t":"clipboard","s":"https://..."}
+    {"t":"clipboard","items":{...},"files":[...]}   same shape as the input message: text, HTML, RTF, PNG, files up to 64 MB
 
 `x, y, w, h` cover only the part of the popup that lies over this window. Open `stream <popup id> <this window id>` to get video of exactly that part. Its background shows only this window, so it can be drawn on top of the window's video as is. Popups need no input connection. Clicks on the window at a popup's position land on the popup on the Mac, because it is on top there.
 
