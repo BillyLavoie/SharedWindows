@@ -123,22 +123,42 @@ final class InputTarget {
 
     init(windowID: CGWindowID) { self.windowID = windowID }
 
+    private let wake = DispatchSemaphore(value: 0)
+    private let wakeLock = NSLock()
+    private var busyUntil = Date.distantPast // look often until then: something on screen is likely changing
+
+    /// Something may have opened, closed or moved (an Accessibility notification, a click or a key): look now,
+    /// then every 30 ms for half a second, while menus open and animate.
+    func poke() {
+        wakeLock.withLock {
+            let idle = busyUntil < Date()
+            busyUntil = Date() + 0.5
+            if idle { wake.signal() } // while busy the loop is already looking every 30 ms
+        }
+    }
+
+    func stop() { done = true; wake.signal() }
+
     /// Reports this window's menus, dropdowns and popovers (same app, higher layer, overlapping it) back to the
     /// client as `popup` / `popup_closed` events, positioned relative to this window, so it can show them too.
+    /// Driven by Accessibility notifications and input; a slow look every 0.5 s catches what sends neither
+    /// (tooltips, some popovers).
     func watchPopups(conn: Conn) {
-        guard isTopLevel else { return }
+        guard isTopLevel, let pid = windowPID(windowID) else { return }
+        Clipboard.subscribe(conn)
         Thread.detachNewThread { [self] in
+            let ax = AXWatch(pid: pid, window: axWindow()) { [weak self] in self?.poke() }
+            defer { ax.stop(); Clipboard.unsubscribe(conn) }
             var known: [CGWindowID: CGRect] = [:]
             var parentSize = CGSize.zero
             var seenWindows: Set<CGWindowID>? // the app's windows on screen when sharing began, plus those reported
             var reported = Set<CGWindowID>()   // windows reported to the client and still on screen
-            var clipboardCount = DispatchQueue.main.sync { NSPasteboard.general.changeCount } // only copies from now on
-            var tick = 0
+            var windowsCheckedAt = Date.distantPast
             while !done {
                 var now: [CGWindowID: CGRect] = [:]
                 let parent = windowBounds(windowID) ?? .zero
                 if parent.size != parentSize { parentSize = parent.size; known = [:] } // popups are placed by it: resend
-                if parent.width > 0, let pid = windowPID(windowID) {
+                if parent.width > 0 {
                     let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
                     for w in infos {
                         // the app's own popups, plus our menu-bar pop-up (AppMenu) shown over this window
@@ -158,11 +178,10 @@ final class InputTarget {
                                    "pw": parentSize.width, "ph": parentSize.height]) // the window's size, to place it by
                 }
                 for id in known.keys where now[id] == nil { events.append(["t": "popup_closed", "id": id]) }
-                if let clip = Clipboard.read(since: &clipboardCount) { events.append(clip) }
                 // new windows of the app (Get Info, Settings, dialogs...): the client opens them too, centred on this
-                // one; every ~0.3 s, since listing all windows costs more than the popup check
-                tick += 1
-                if tick % 10 == 1, let pid = windowPID(windowID) {
+                // one; at most every ~0.3 s, since listing windows costs more than the popup check
+                if -windowsCheckedAt.timeIntervalSinceNow >= 0.3 {
+                    windowsCheckedAt = Date()
                     let mine = windowEntries(pid: pid).filter {
                         ($0["w"] as? CGFloat ?? 0) >= 100 && ($0["h"] as? CGFloat ?? 0) >= 60
                     }
@@ -186,7 +205,9 @@ final class InputTarget {
                     guard let d = try? JSONSerialization.data(withJSONObject: e), conn.write(d + Data("\n".utf8)) else { return }
                 }
                 known = now
-                usleep(30_000)
+                // our own menu-bar pop-up sends the app no notifications: look often while it is open
+                let busy = AppMenu.isOpen || wakeLock.withLock { busyUntil > Date() }
+                _ = wake.wait(timeout: .now() + (busy ? 0.03 : 0.5))
             }
         }
     }
@@ -198,6 +219,8 @@ final class InputTarget {
         guard let m = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
               let t = m["t"] as? String else { log("input \(windowID): bad message \(line.prefix(200))"); return }
         let num = { (k: String) in (m[k] as? NSNumber)?.doubleValue ?? 0 }
+        if t != "move" && t != "scroll" { poke() } // clicks and keys are what open and close menus
+        WindowStream.wake(window: windowID) // input usually changes the picture: capture at full rate again
 
         switch t {
         case "focus":

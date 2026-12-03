@@ -32,6 +32,29 @@ func selfTest() {
     precondition(r.readLine()?.utf8.count == big && r.readLine() == "next" && r.readLine() == nil)
     precondition(Date().timeIntervalSince(t0) < 2, "readLine is slow on long lines")
     r.close()
+
+    // repeat detection, for the packed format capture uses and a planar one
+    for format in [kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange] {
+        func frame(_ byte: UInt8) -> CVPixelBuffer {
+            var px: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 64, 32, format, nil, &px)
+            CVPixelBufferLockBaseAddress(px!, [])
+            if CVPixelBufferIsPlanar(px!) {
+                for p in 0..<CVPixelBufferGetPlaneCount(px!) {
+                    memset(CVPixelBufferGetBaseAddressOfPlane(px!, p), Int32(byte),
+                           CVPixelBufferGetBytesPerRowOfPlane(px!, p) * CVPixelBufferGetHeightOfPlane(px!, p))
+                }
+            } else {
+                memset(CVPixelBufferGetBaseAddress(px!), Int32(byte), CVPixelBufferGetDataSize(px!))
+            }
+            CVPixelBufferUnlockBaseAddress(px!, [])
+            return px!
+        }
+        precondition(samePixels(frame(7), frame(7)) && !samePixels(frame(7), frame(8)), "samePixels, format \(format)")
+        if format != kCVPixelFormatType_32BGRA { // noise is no change; a real difference is
+            precondition(!realChange(frame(7), frame(8)) && realChange(frame(7), frame(40)), "realChange")
+        }
+    }
     print("selftest ok")
 }
 
@@ -53,6 +76,11 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     private var floated = false
     let codec = Prefs.codec // fixed per stream; the client recognises it from the first NAL unit
     private var displayOrigin: CGPoint? // set when capturing a popup as a screen region
+    private var lastFrame: CVPixelBuffer? // the last changed frame, to skip repeats of it
+    private var refinesLeft = 0
+    private var idleFrames = 0
+    private var idle = false // capturing at idleFPS: comparing every repeated frame costs too, ~4% of a core at 60 fps
+    private static let idleFPS = 10
     private var needKey = false // a frame was skipped: send nothing more until the keyframe asked for then
 
     let parentID: CGWindowID? // for popups: only the part over this window is captured
@@ -129,6 +157,7 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
                 t.setEventHandler { [weak self] in self?.followWindowSize() }
                 t.resume()
                 sizeTimer = t
+                Self.lock.withLock { Self.live[parentID ?? windowID, default: []].append(self) }
                 log("stream \(windowID): started \(config.width)x\(config.height) (\(name))")
                 if stopped { stop() }
             } catch {
@@ -137,7 +166,26 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// Back to full frame rate. Input from Linux calls this, so typing and clicking never wait for a slow frame.
+    func wake() { queue.async { [self] in idleFrames = 0; if idle { setIdle(false) } } }
+
+    /// Fewer captured frames while nothing changes; full speed again on the first change (or input).
+    private func setIdle(_ on: Bool) {
+        idle = on
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(on ? Self.idleFPS : Prefs.maxFPS))
+        stream?.updateConfiguration(config) { [self] err in if let err { log("stream \(windowID): frame rate change failed \(err)") } }
+    }
+
+    // live streams by the window whose input wakes them: a window's own stream and its popups'
+    private static let lock = NSLock()
+    private static var live: [CGWindowID: [WindowStream]] = [:]
+
+    static func wake(window id: CGWindowID) {
+        lock.withLock { live[id] ?? [] }.forEach { $0.wake() }
+    }
+
     func stop() {
+        Self.lock.withLock { Self.live[parentID ?? windowID]?.removeAll { $0 === self } }
         stopped = true
         if floated { floated = false; defiEndSharing(windowID) }
         sizeTimer?.cancel()
@@ -160,6 +208,25 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
               let att = (CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
               let raw = att[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let px = CMSampleBufferGetImageBuffer(sb) else { return }
+        // ScreenCaptureKit hands over ~35 "complete" frames a second, all marked dirty, even for a window where
+        // nothing changes; encoding them cost ~10% of a core per idle window. Skip exact repeats, unless a keyframe
+        // is due. The repeats right after a change still go out (~0.5 s): the encoder sharpens a still image
+        // over them.
+        if samePixels(px, lastFrame) {
+            idleFrames += 1
+            if !idle && idleFrames >= Prefs.maxFPS { setIdle(true) } // a second without change
+            if !forceKey && refinesLeft == 0 { return }
+            refinesLeft = max(0, refinesLeft - 1)
+        } else {
+            // a still window's frames also flip by ±1 level now and then (rounding noise): send that, but only a
+            // real change brings back full speed and the frames that sharpen it
+            if lastFrame.map({ realChange(px, $0) }) ?? true {
+                refinesLeft = 12 // the encoder's picture settles within ~11 frames
+                idleFrames = 0
+                if idle { setIdle(false) }
+            }
+            lastFrame = px
+        }
 
         let w = CVPixelBufferGetWidth(px), h = CVPixelBufferGetHeight(px)
         if session == nil || w != encW || h != encH {
@@ -268,6 +335,47 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         out += avcc
         if !conn.write(out) { conn.shutdown() }
     }
+}
+
+/// Whether two frames have the same pixels. memcmp stops at the first difference, so a changed frame costs
+/// almost nothing to check; a repeat costs one read of the frame, far less than encoding it.
+func samePixels(_ a: CVPixelBuffer, _ b: CVPixelBuffer?) -> Bool {
+    guard let b, a !== b, CVPixelBufferGetWidth(a) == CVPixelBufferGetWidth(b),
+          CVPixelBufferGetHeight(a) == CVPixelBufferGetHeight(b),
+          CVPixelBufferGetPixelFormatType(a) == CVPixelBufferGetPixelFormatType(b) else { return false }
+    CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+    if !CVPixelBufferIsPlanar(a) { // BGRA: one plane, which the plane functions report as none
+        let rowBytes = CVPixelBufferGetBytesPerRow(a)
+        guard rowBytes == CVPixelBufferGetBytesPerRow(b),
+              let pa = CVPixelBufferGetBaseAddress(a), let pb = CVPixelBufferGetBaseAddress(b) else { return false }
+        return memcmp(pa, pb, rowBytes * CVPixelBufferGetHeight(a)) == 0
+    }
+    for p in 0..<CVPixelBufferGetPlaneCount(a) {
+        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(a, p)
+        guard rowBytes == CVPixelBufferGetBytesPerRowOfPlane(b, p),
+              let pa = CVPixelBufferGetBaseAddressOfPlane(a, p), let pb = CVPixelBufferGetBaseAddressOfPlane(b, p),
+              memcmp(pa, pb, rowBytes * CVPixelBufferGetHeightOfPlane(a, p)) == 0 else { return false }
+    }
+    return true
+}
+
+/// Whether a frame really changed: some pixel, on every 16th row, differs by more than 2 brightness levels.
+/// Rounding noise (±1 over the whole window) doesn't; a scroll, a video or a blinking caret does. Stops at the
+/// first such pixel, so a busy window costs almost nothing to check.
+func realChange(_ a: CVPixelBuffer, _ b: CVPixelBuffer) -> Bool {
+    guard CVPixelBufferIsPlanar(a), CVPixelBufferIsPlanar(b), CVPixelBufferGetWidth(a) == CVPixelBufferGetWidth(b),
+          CVPixelBufferGetHeight(a) == CVPixelBufferGetHeight(b) else { return true }
+    CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+    guard let pa = CVPixelBufferGetBaseAddressOfPlane(a, 0)?.assumingMemoryBound(to: UInt8.self),
+          let pb = CVPixelBufferGetBaseAddressOfPlane(b, 0)?.assumingMemoryBound(to: UInt8.self) else { return true }
+    let ra = CVPixelBufferGetBytesPerRowOfPlane(a, 0), rb = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+    let w = CVPixelBufferGetWidth(a)
+    for y in stride(from: 0, to: CVPixelBufferGetHeightOfPlane(a, 0), by: 16) {
+        for x in 0..<w where abs(Int(pa[y * ra + x]) - Int(pb[y * rb + x])) > 2 { return true }
+    }
+    return false
 }
 
 private func even(_ v: CGFloat) -> Int { max(2, Int(v.rounded()) & ~1) }

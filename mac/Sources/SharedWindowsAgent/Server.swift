@@ -153,7 +153,7 @@ func handle(_ c: Conn) {
         let target = InputTarget(windowID: id)
         target.watchPopups(conn: c)
         while let line = c.readLine() { target.handle(line) }
-        target.done = true
+        target.stop()
     default:
         c.write(Data("error: expected `list`, `apps`, `open <app>`, `quit <app>`, `icon <app>`, `stream <id>` or `input <id>`\n".utf8))
     }

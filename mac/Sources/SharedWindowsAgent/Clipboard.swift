@@ -9,22 +9,53 @@ enum Clipboard {
     ]
     static let maxFileBytes = 64 << 20 // per copy: files beyond it are left out
     private static var fromLinuxCount = -1 // pasteboard changeCount right after Linux content was put on it
-    private static var lastSent = -1 // every shared window watches the clipboard: only the first to see a copy sends it
+    // main thread only: the input connections of shared windows, and one timer for all of them (macOS has no
+    // clipboard notification); one connection gets each copy, the Linux clipboard is shared by all its windows
+    private static var subscribers: [ObjectIdentifier: Conn] = [:]
+    private static var timer: DispatchSourceTimer?
+    private static var seenCount = 0
+
+    static func subscribe(_ c: Conn) {
+        DispatchQueue.main.async {
+            if subscribers.isEmpty { // only copies from now on
+                seenCount = NSPasteboard.general.changeCount
+                let t = DispatchSource.makeTimerSource(queue: .main)
+                t.schedule(deadline: .now() + 0.25, repeating: 0.25)
+                t.setEventHandler(handler: check)
+                t.resume()
+                timer = t
+            }
+            subscribers[ObjectIdentifier(c)] = c
+        }
+    }
+
+    static func unsubscribe(_ c: Conn) {
+        DispatchQueue.main.async {
+            subscribers[ObjectIdentifier(c)] = nil
+            if subscribers.isEmpty { timer?.cancel(); timer = nil }
+        }
+    }
+
+    private static func check() {
+        guard let c = subscribers.values.first, let event = read(since: &seenCount) else { return }
+        DispatchQueue.global().async { // encoding and sending up to 64 MB must not hold up the main thread
+            if let d = try? JSONSerialization.data(withJSONObject: event) { c.write(d + Data("\n".utf8)) }
+        }
+    }
 
     /// The Mac clipboard as a `clipboard` event if it changed since `count`, or nil if not, if Linux put it
     /// there, or if a password manager marked it concealed or transient (nspasteboard.org convention).
-    static func read(since count: inout Int) -> [String: Any]? {
-        DispatchQueue.main.sync {
+    private static func read(since count: inout Int) -> [String: Any]? {
+        do {
             let pb = NSPasteboard.general
             guard pb.changeCount != count else { return nil }
             let present = Set((pb.types ?? []).map(\.rawValue))
             // a copy clears the clipboard, then writes: if we look in between (big images take a while), look again
             guard !present.isEmpty else { return nil }
             count = pb.changeCount
-            guard count != fromLinuxCount, count != lastSent,
+            guard count != fromLinuxCount,
                   present.isDisjoint(with: ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"])
             else { return nil }
-            lastSent = count
             var items: [String: String] = [:]
             for (mime, type) in types { if let d = pb.data(forType: type) { items[mime] = d.base64EncodedString() } }
             if items["image/png"] == nil, let tiff = pb.data(forType: .tiff), // Mac apps often copy images as TIFF only
