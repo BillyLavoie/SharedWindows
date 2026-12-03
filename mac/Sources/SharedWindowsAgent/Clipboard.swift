@@ -9,6 +9,7 @@ enum Clipboard {
     ]
     static let maxFileBytes = 64 << 20 // per copy: files beyond it are left out
     private static var fromLinuxCount = -1 // pasteboard changeCount right after Linux content was put on it
+    private static var lastSent = -1 // every shared window watches the clipboard: only the first to see a copy sends it
 
     /// The Mac clipboard as a `clipboard` event if it changed since `count`, or nil if not, if Linux put it
     /// there, or if a password manager marked it concealed or transient (nspasteboard.org convention).
@@ -20,9 +21,10 @@ enum Clipboard {
             // a copy clears the clipboard, then writes: if we look in between (big images take a while), look again
             guard !present.isEmpty else { return nil }
             count = pb.changeCount
-            guard count != fromLinuxCount,
+            guard count != fromLinuxCount, count != lastSent,
                   present.isDisjoint(with: ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"])
             else { return nil }
+            lastSent = count
             var items: [String: String] = [:]
             for (mime, type) in types { if let d = pb.data(forType: type) { items[mime] = d.base64EncodedString() } }
             if items["image/png"] == nil, let tiff = pb.data(forType: .tiff), // Mac apps often copy images as TIFF only
@@ -32,8 +34,9 @@ enum Clipboard {
             var files: [[String: String]] = []
             var total = 0
             let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-            for url in urls { // folders don't read as Data, so they're skipped
-                guard let d = try? Data(contentsOf: url), total + d.count <= maxFileBytes else { continue }
+            for url in urls { // folders are skipped; sizes are checked before reading, so a huge file is never loaded
+                guard let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true,
+                      let size = v.fileSize, total + size <= maxFileBytes, let d = try? Data(contentsOf: url) else { continue }
                 total += d.count
                 files.append(["name": url.lastPathComponent, "data": d.base64EncodedString()])
             }
@@ -45,8 +48,7 @@ enum Clipboard {
     /// Puts a `clipboard` message from Linux on the Mac clipboard. Files land in a cache folder that's
     /// replaced on every copy, and go on the clipboard as file URLs, as Finder does.
     static func write(_ m: [String: Any]) {
-        var items = m["items"] as? [String: String] ?? [:]
-        if let s = m["s"] as? String { items["text/plain;charset=utf-8"] = Data(s.utf8).base64EncodedString() } // older clients
+        let items = m["items"] as? [String: String] ?? [:]
         var urls: [URL] = []
         if let files = m["files"] as? [[String: String]], !files.isEmpty {
             let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]

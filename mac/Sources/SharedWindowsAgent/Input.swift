@@ -116,6 +116,8 @@ final class InputTarget {
     ]
 
     var done = false
+    private var blockedCheckedAt = Date.distantPast
+    private var blocked = false
     /// Menus/popups (layer > 0) must never be refocused: raising their app's window would dismiss them.
     private lazy var isTopLevel = windowLayer(windowID) == 0
 
@@ -161,9 +163,8 @@ final class InputTarget {
                 // one; every ~0.3 s, since listing all windows costs more than the popup check
                 tick += 1
                 if tick % 10 == 1, let pid = windowPID(windowID) {
-                    let mine = windowEntries().filter {
-                        ($0["pid"] as? NSNumber)?.int32Value == pid && $0["onscreen"] as? Bool == true
-                            && ($0["w"] as? CGFloat ?? 0) >= 100 && ($0["h"] as? CGFloat ?? 0) >= 60
+                    let mine = windowEntries(pid: pid).filter {
+                        ($0["w"] as? CGFloat ?? 0) >= 100 && ($0["h"] as? CGFloat ?? 0) >= 60
                     }
                     let ids = mine.compactMap { ($0["id"] as? NSNumber)?.uint32Value }
                     if let seen = seenWindows {
@@ -191,7 +192,9 @@ final class InputTarget {
     }
 
     func handle(_ line: String) {
-        guard !isBlocked(window: windowID) else { return } // the app may get blocked mid-session
+        // the app may get blocked mid-session; checked once a second, not on every mouse move
+        if -blockedCheckedAt.timeIntervalSinceNow > 1 { blocked = isBlocked(window: windowID); blockedCheckedAt = Date() }
+        guard !blocked else { return }
         guard let m = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
               let t = m["t"] as? String else { log("input \(windowID): bad message \(line.prefix(200))"); return }
         let num = { (k: String) in (m[k] as? NSNumber)?.doubleValue ?? 0 }

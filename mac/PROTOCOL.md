@@ -1,8 +1,8 @@
 # Agent wire protocol (v0)
 
-The agent listens on **127.0.0.1:7878 on the Mac only**. Reach it from Linux through SSH:
+The agent listens on the Unix socket **`~/.sharedwindows/agent.sock`** on the Mac, which only its user can open. Reach it from Linux through SSH (the remote path must be absolute):
 
-    ssh -N -L 7878:127.0.0.1:7878 mbp
+    ssh -N -o StreamLocalBindUnlink=yes -L $XDG_RUNTIME_DIR/sharedwindows.sock:/Users/you/.sharedwindows/agent.sock mbp
 
 Each TCP connection starts with one command line (`\n`-terminated) that picks its mode.
 
@@ -34,11 +34,13 @@ The agent sends raw **HEVC (H.265)** or **H.264** Annex B (no framing) until eit
 - It starts with a keyframe and repeats the parameter sets (VPS/SPS/PPS) on every keyframe.
 - Resolution is the window's native pixel size (points × backing scale, rounded to even). With H.264, windows over 4096 px on a side or 36,864 macroblocks are scaled down, keeping their shape, so don't derive the window's size in points from the video. When the window resizes, it changes in-stream with a new keyframe.
 - Frames arrive only when the window content changes, so a static window sends nothing after the first frame.
+- When the connection can't keep up, frames are skipped until the next keyframe rather than queued, so the picture stays current.
+- The stream declares BT.709 colour.
 - The window's content is captured even when it is covered. The stream pauses while the window is minimized.
 
 To test it:
 
-    (echo "stream 1234"; cat) | nc 127.0.0.1 7878 | ffplay -fflags nobuffer -flags low_delay -probesize 32 -
+    (echo "stream 1234"; cat) | nc -U ~/.sharedwindows/agent.sock | ffplay -fflags nobuffer -flags low_delay -probesize 32 -
 
 ## `input <id>`
 The client sends JSON lines. `x`/`y` are **fractions** (0–1) of the window, from its top-left corner including the title bar, which is the same area the video shows. That keeps input independent of the video's resolution.
@@ -52,7 +54,7 @@ The client sends JSON lines. `x`/`y` are **fractions** (0–1) of the window, fr
 | `{"t":"scroll","x":..,"y":..,"dx":0,"dy":-40}` | Pixel scroll at that point. |
 | `{"t":"key","code":0,"down":true}` | macOS virtual keycode (kVK_*). Modifier keys (55 Cmd, 56 Shift, 58 Opt, 59 Ctrl, ...) are tracked and applied to later events. |
 | `{"t":"text","s":"j","code":38}` | Types a Unicode string, independent of the Mac's keyboard layout. The optional `code` (kVK_*) is the key it came from, for apps that react to keys rather than text, such as Space for Quick Look. |
-| `{"t":"clipboard","items":{"text/plain;charset=utf-8":"<base64>","text/html":"…","text/rtf":"…","image/png":"…"},"files":[{"name":"a.pdf","data":"<base64>"}]}` | Puts this on the Mac clipboard in every format given. Files are saved in a cache folder and copied as file URLs, like Finder does. The Linux client sends it just before a Cmd+V, and only if the clipboard has changed. |
+| `{"t":"clipboard","items":{"text/plain;charset=utf-8":"<base64>","text/html":"…","text/rtf":"…","image/png":"…"},"files":[{"name":"a.pdf","data":"<base64>"}]}` | Puts this on the Mac clipboard in every format given. The whole message is one line. Files are saved in a cache folder and copied as file URLs, like Finder does. The Linux client sends it just before a Cmd+V, and only if the clipboard has changed. |
 | `{"t":"resize","w":800,"h":600}` | Resizes the Mac window, in points. The stream follows within about 0.2 s. |
 
 The agent also writes events back on the input connection, as JSON lines. They report the window's menus, dropdowns, popovers and tooltips, which macOS draws as separate windows:

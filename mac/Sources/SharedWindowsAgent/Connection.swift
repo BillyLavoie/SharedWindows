@@ -96,8 +96,10 @@ struct ConnectionSettings: View {
         }
         .formStyle(.grouped)
         .frame(width: 560, height: 540)
+        .onAppear { ssh = remoteLoginEnabled() }
         .onReceive(tick) { _ in
-            ssh = remoteLoginEnabled()
+            // each check is a real SSH connection (sshd starts a process and logs it): only poll while it's off
+            if !ssh { ssh = remoteLoginEnabled() }
             screen = CGPreflightScreenCaptureAccess()
             accessibility = AXIsProcessTrusted()
             activity = Activity.snapshot

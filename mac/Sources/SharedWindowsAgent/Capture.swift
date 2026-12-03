@@ -3,25 +3,35 @@ import VideoToolbox
 
 let startCode = Data([0, 0, 0, 1])
 
-/// VideoToolbox emits AVCC (4-byte big-endian length prefixes); the wire format is Annex B (start codes).
-func avccToAnnexB(_ d: Data) -> Data {
-    var out = Data(capacity: d.count + 16)
+/// VideoToolbox emits AVCC (4-byte big-endian length prefixes); the wire format is Annex B (start codes). Both are
+/// 4 bytes, so this converts in place, without copying the frame. False if a length runs past the end.
+func avccToAnnexB(_ d: inout Data) -> Bool {
     var i = d.startIndex
     while i + 4 <= d.endIndex {
         let n = d[i..<i + 4].reduce(0) { $0 << 8 | Int($1) }
-        i += 4
-        guard n > 0, i + n <= d.endIndex else { break }
-        out += startCode
-        out += d[i..<i + n]
-        i += n
+        guard n > 0, i + 4 + n <= d.endIndex else { return false }
+        d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 1
+        i += 4 + n
     }
-    return out
+    return i == d.endIndex
 }
 
 func selfTest() {
-    let avcc = Data([0, 0, 0, 2, 0x65, 0xAA, 0, 0, 0, 1, 0x41])
-    precondition(avccToAnnexB(avcc) == Data([0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x41]))
-    precondition(avccToAnnexB(Data([0, 0, 0, 9, 1])).isEmpty) // truncated NAL is dropped, not over-read
+    var avcc = Data([0, 0, 0, 2, 0x65, 0xAA, 0, 0, 0, 1, 0x41])
+    precondition(avccToAnnexB(&avcc) && avcc == Data([0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x41]))
+    var truncated = Data([0, 0, 0, 9, 1])
+    precondition(!avccToAnnexB(&truncated)) // a truncated NAL is refused, not over-read
+
+    // a long line (a big clipboard paste) must read in linear time, and the line after it must survive
+    var sv: [Int32] = [0, 0]
+    precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0)
+    let (a, b) = (sv[0], sv[1])
+    let big = 8 << 20
+    Thread.detachNewThread { let w = Conn(fd: b); w.write(Data(repeating: 65, count: big) + Data("\nnext\n".utf8)); w.close() }
+    let r = Conn(fd: a), t0 = Date()
+    precondition(r.readLine()?.utf8.count == big && r.readLine() == "next" && r.readLine() == nil)
+    precondition(Date().timeIntervalSince(t0) < 2, "readLine is slow on long lines")
+    r.close()
     print("selftest ok")
 }
 
@@ -43,6 +53,7 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     private var floated = false
     let codec = Prefs.codec // fixed per stream; the client recognises it from the first NAL unit
     private var displayOrigin: CGPoint? // set when capturing a popup as a screen region
+    private var needKey = false // a frame was skipped: send nothing more until the keyframe asked for then
 
     let parentID: CGWindowID? // for popups: only the part over this window is captured
 
@@ -50,6 +61,10 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         self.windowID = windowID
         self.parentID = parentID
         self.conn = conn
+        // a small send buffer, so a slow network shows up as "can't write" (frames are then skipped) within
+        // ~0.1 s, instead of queueing seconds of video
+        var bytes: Int32 = 256 << 10
+        setsockopt(conn.fd, SOL_SOCKET, SO_SNDBUF, &bytes, socklen_t(MemoryLayout<Int32>.size))
     }
 
     func start() {
@@ -99,6 +114,7 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
                 (config.width, config.height) = videoSize(size)
                 config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(Prefs.maxFPS))
                 config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2 // matches what the encoder declares
                 config.showsCursor = false // the Linux side draws its own cursor
                 config.queueDepth = 5
                 self.filter = filter
@@ -202,6 +218,11 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         guard st == noErr, let s else { log("stream \(windowID): encoder create failed \(st)"); return false }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        // say which colours these are, so decoders don't guess from the height (BT.601 for small popups, BT.2020
+        // for 5K windows) and tint them
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCMFormatDescriptionTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: codec == "h264" ? kVTProfileLevel_H264_ConstrainedHigh_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
         // ~3 bits per pixel per second: a 5K window gets ~33 Mbps so animated content stays sharp; LAN-friendly cap
         let bitrate = min(Prefs.maxMbps * 1_000_000, max(Prefs.minMbps * 1_000_000, w * h * 3))
@@ -217,6 +238,13 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         var out = Data()
         let notSync = ((CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]])?
             .first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+        if notSync && (needKey || !conn.canWrite) {
+            // the network is behind: skip frames rather than queue them (the lag would only grow), then resync
+            // on a fresh keyframe
+            if !needKey { needKey = true; queue.async { self.forceKey = true } }
+            return
+        }
+        needKey = false
         if !notSync, let fmt = CMSampleBufferGetFormatDescription(sb) {
             // (VPS,) SPS, PPS: resent on every keyframe so a decoder can join at any keyframe
             let parameterSet = codec == "h264" ? CMVideoFormatDescriptionGetH264ParameterSetAtIndex
@@ -236,8 +264,8 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         let st = avcc.withUnsafeMutableBytes {
             CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!)
         }
-        guard st == noErr else { return }
-        out += avccToAnnexB(avcc)
+        guard st == noErr, avccToAnnexB(&avcc) else { return }
+        out += avcc
         if !conn.write(out) { conn.shutdown() }
     }
 }

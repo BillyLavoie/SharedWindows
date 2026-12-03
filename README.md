@@ -120,7 +120,7 @@ The Mac app logs to `~/Library/Logs/SharedWindowsAgent.log`.
 
 The Mac app (`mac/`) is a small Swift menu-bar app. It captures each requested window with ScreenCaptureKit and encodes it in hardware with VideoToolbox (HEVC or H.264). It replays input with Quartz events and the Accessibility API.
 
-It only listens on the Mac's own `127.0.0.1:7878`. The Linux client (`linux/sharedwindows.py`, Python with GTK 4 and GStreamer) reaches that port through an SSH tunnel, decodes the video in hardware where it can, and sends input and clipboard contents back.
+It only listens on a Unix socket in your Mac home folder (`~/.sharedwindows/agent.sock`) that only your user can open. The Linux client (`linux/sharedwindows.py`, Python with GTK 4 and GStreamer) reaches it through an SSH tunnel that ends in a socket only you can open on Linux too, decodes the video in hardware where it can, and sends input and clipboard contents back.
 
 The wire protocol is plain text and JSON lines plus raw video; it's documented in [`mac/PROTOCOL.md`](mac/PROTOCOL.md).
 

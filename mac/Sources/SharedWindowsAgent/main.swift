@@ -32,7 +32,7 @@ if Bundle.main.bundlePath.hasPrefix("/Applications/"), !UserDefaults.standard.bo
     UserDefaults.standard.set(true, forKey: "loginItemSetUp")
 }
 let statusMenu = StatusMenu() // kept alive for the app's lifetime
-startServer(port: 7878)
+startServer(path: agentSocket)
 bonjour.publish()
 if !remoteLoginEnabled() { // Linux can't reach us without SSH: show how to turn it on
     log("Remote Login is off")

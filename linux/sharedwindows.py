@@ -11,6 +11,9 @@
 import base64, hashlib, json, os, re, shutil, socket, subprocess, sys, threading, time
 
 import gi
+# GTK's Vulkan renderer (4.24) shows the decoder's two-plane NV12 DMABufs with broken colour (green/yellow);
+# its GL renderer shows them right at the same speed. Set before GTK starts; a user's own choice wins.
+os.environ.setdefault("GSK_RENDERER", "ngl")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gst", "1.0")
@@ -22,7 +25,9 @@ APP_DIR = os.path.expanduser("~/.local/share/sharedwindows")
 INSTALLED = os.path.join(APP_DIR, "sharedwindows.py")  # the copy the app launcher runs (see install_self)
 APPS_DIR = os.path.expanduser("~/.local/share/applications")
 NOT_SET_UP = "Not connected to a Mac yet: run sharedwindows.py without arguments to set it up."
-PORT = 7878
+# the tunnel's local end: a socket only this user can open (unlike a TCP port, which any local process could use)
+SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache/sharedwindows"), "sharedwindows.sock")
+MAC_SOCK = ".sharedwindows/agent.sock"  # the agent's socket, in the Mac user's home
 
 # Linux -> Mac modifiers. Ctrl acts as Cmd so Ctrl+C/V/N/W do what you expect, and Super stays free for niri.
 MODIFIERS = {
@@ -74,6 +79,18 @@ def decoder_for(codec):
     return next((d for d in (f"va{codec}dec", f"avdec_{codec}") if Gst.ElementFactory.find(d)), "decodebin")
 
 
+def decode_chain(codec):
+    """Pipeline from the decoder to the sink. VA-API frames stay on the GPU as DMABufs (vapostproc): for 5K video,
+    127 fps on 10x less CPU than videoconvert, which managed ~27 fps. Needs GTK's GL renderer (see GSK_RENDERER
+    above). Software decoders, and sinks too old for DMABuf, go through videoconvert."""
+    dec = decoder_for(codec)
+    sink = Gst.ElementFactory.find("gtk4paintablesink")
+    if dec.startswith("va") and Gst.ElementFactory.find("vapostproc") and sink and any(
+            "DMABuf" in t.get_caps().to_string() for t in sink.get_static_pad_templates()):
+        return f"{dec} ! vapostproc ! video/x-raw(memory:DMABuf)"
+    return f"{dec} ! videoconvert"
+
+
 def selftest():
     assert stream_codec(b"\x00\x00\x00\x01\x67\x64") == "h264" and stream_codec(b"\x00\x00\x00\x01\x40\x01") == "h265"
     assert stream_codec(b"\x00\x00") is None
@@ -100,11 +117,21 @@ def selftest():
     print("selftest ok")
 
 
-def connect(cmd):
-    s = socket.create_connection(("127.0.0.1", PORT))
-    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+def connect(cmd, timeout=None):
+    """A connection to the agent that has sent `cmd`. One-shot commands pass a timeout, so a Mac that went to sleep
+    behind a live tunnel raises instead of hanging; streams wait as long as the window is open."""
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    s.connect(SOCK)
     s.sendall(cmd.encode() + b"\n")
     return s
+
+
+def recv_all(s):
+    data = b""
+    while chunk := s.recv(65536):
+        data += chunk
+    return data
 
 
 def load_config():
@@ -124,31 +151,46 @@ def ssh_base(cfg=None):
     if not cfg.get("host"):
         return None
     # accept-new: trust a Mac's key the first time (like answering "yes"), but refuse it if it ever changes
-    opts = ["ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes"]
+    # ServerAlive: notice within ~10 s that the Mac slept or left the network, so the tunnel ends and is rebuilt
+    opts = ["ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes",
+            "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+            "-o", "ControlPath=none"]  # our own connection: a shared ControlMaster would own (and end) the tunnel
     if cfg.get("identity"):
         opts += ["-i", cfg["identity"]]
     return opts, cfg["host"]
 
 
-def ensure_tunnel():
-    """The agent only listens on the Mac's localhost; reach it through an SSH port forward. False if it can't."""
+def tunnel_up():
     try:
-        socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(1)
+            s.connect(SOCK)
         return True
     except OSError:
-        pass
+        return False
+
+
+def ensure_tunnel():
+    """The agent only listens on a socket in the Mac user's home; reach it through SSH. False if it can't."""
+    if tunnel_up():
+        return True
     if not (base := ssh_base()):
         return False
     opts, host = base
-    subprocess.Popen(opts + ["-f", "-N", "-o", "ExitOnForwardFailure=yes", "-L", f"{PORT}:127.0.0.1:{PORT}", host],
-                     stdin=subprocess.DEVNULL)
+    try:  # ssh needs the Mac's socket as an absolute path
+        home = subprocess.run(opts + [host, 'echo "$HOME"'], capture_output=True, text=True, timeout=20,
+                              stdin=subprocess.DEVNULL).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if not home:
+        return False
+    os.makedirs(os.path.dirname(SOCK), mode=0o700, exist_ok=True)
+    subprocess.Popen(opts + ["-f", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes",
+                             "-L", f"{SOCK}:{home}/{MAC_SOCK}", host], stdin=subprocess.DEVNULL)
     for _ in range(50):
         time.sleep(0.2)
-        try:
-            socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+        if tunnel_up():
             return True
-        except OSError:
-            pass
     return False
 
 
@@ -219,7 +261,7 @@ def connect_mac(addr, password):
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     with open(CONFIG, "w") as f:
         json.dump(cfg, f)
-    subprocess.run(["pkill", "-f", f"^ssh .*-L {PORT}:127.0.0.1:{PORT}"], check=False)  # a tunnel to another Mac
+    subprocess.run(["pkill", "-f", f"^ssh .*-L {SOCK}:"], check=False)  # a tunnel to another Mac
     if not ensure_tunnel():
         return False, ("Connected to the Mac, but SharedWindows isn't answering there. "
                        "Open SharedWindows on the Mac and press Connect again."), False
@@ -305,10 +347,7 @@ class Onboarding(Gtk.ApplicationWindow):
 
 
 def list_windows():
-    s, data = connect("list"), b""
-    while chunk := s.recv(65536):
-        data += chunk
-    return json.loads(data)
+    return json.loads(recv_all(connect("list", timeout=10)))
 
 
 def is_real_window(w):
@@ -333,7 +372,7 @@ def find_or_launch(name):
     wins = app_windows(name, list_windows())
     if wins:
         return wins
-    reply = connect(f"open {name}").recv(4096).decode().strip()
+    reply = connect(f"open {name}", timeout=35).recv(4096).decode().strip()
     if reply != "ok":
         raise RuntimeError(reply)
     for _ in range(300):  # big apps (e.g. Bambu Studio) can take a while to show their first window
@@ -360,9 +399,7 @@ def desktop_quote(arg):
 
 def icon_png(name):
     """The Mac app's icon as PNG bytes, or None if the Mac doesn't know the app."""
-    s, data = connect(f"icon {name}"), b""
-    while chunk := s.recv(65536):
-        data += chunk
+    data = recv_all(connect(f"icon {name}", timeout=10))
     return data if data.startswith(b"\x89PNG") else None
 
 
@@ -381,10 +418,7 @@ def fetch_icon(name):
 
 
 def list_apps():
-    s, data = connect("apps"), b""
-    while chunk := s.recv(65536):
-        data += chunk
-    return json.loads(data)
+    return json.loads(recv_all(connect("apps", timeout=10)))
 
 
 def launch_app(name):
@@ -516,12 +550,16 @@ class Picker(Gtk.ApplicationWindow):
     def refresh(self):
         self.list.remove_all()
         self.icon_widgets.clear()
-        wins = sorted((w for w in list_windows() if is_real_window(w)), key=lambda w: (w["app"].lower(), w["title"]))
+        try:
+            wins = sorted((w for w in list_windows() if is_real_window(w)), key=lambda w: (w["app"].lower(), w["title"]))
+            apps = list_apps()
+        except (OSError, ValueError):
+            wins, apps = [], []  # the Mac isn't answering: an empty list, Refresh tries again
         with_windows = {w["app"] for w in wins}
         for w in wins:
             self.add_row(w["app"], w, f"<b>{GLib.markup_escape_text(w['app'])}</b>  {GLib.markup_escape_text(w['title'])}"
 , running=True)
-        for a in list_apps():  # shown only while searching: launching an app that has no window open
+        for a in apps:  # shown only while searching: launching an app that has no window open
             if a["name"] not in with_windows:
                 self.add_row(a["name"], None, f"<b>{GLib.markup_escape_text(a['name'])}</b>  <i>"
                              + ("open a window" if a["running"] else "launch") + "</i>", running=a["running"])
@@ -581,7 +619,7 @@ class Picker(Gtk.ApplicationWindow):
         return button
 
     def quit_app(self, app):
-        reply = connect(f"quit {app}").recv(4096).decode().strip()
+        reply = connect(f"quit {app}", timeout=10).recv(4096).decode().strip()
         if reply != "ok":
             Gtk.AlertDialog(message=reply).show(self)
         GLib.timeout_add(1500, lambda: self.refresh() and False)  # give it a moment to close its windows
@@ -639,7 +677,8 @@ class Remote:
             self.pipeline = Gst.parse_launch(
                 "appsrc name=src is-live=true do-timestamp=true format=time "
                 f"caps=video/x-{codec},stream-format=byte-stream,alignment=none "
-                f"! {parse} ! {decoder_for(codec)} ! videoconvert ! gtk4paintablesink name=sink sync=false")
+                f"! {parse} ! {decode_chain(codec)} ! gtk4paintablesink name=sink sync=false")
+            self.src = self.pipeline.get_by_name("src")
             paintable = self.pipeline.get_by_name("sink").props.paintable
             self.picture.set_paintable(paintable)
             if self.on_paintable:
@@ -667,7 +706,7 @@ class Remote:
                 if not self.pipeline:
                     break  # closed meanwhile
                 data = head
-            self.pipeline.get_by_name("src").emit("push-buffer", Gst.Buffer.new_wrapped(data))
+            self.src.emit("push-buffer", Gst.Buffer.new_wrapped(data))
         if not self.closed:
             GLib.idle_add(on_end)  # the Mac window closed (or the agent went away)
 
@@ -771,6 +810,12 @@ CLIP_DIR = os.path.expanduser("~/.cache/sharedwindows/clipboard")
 MAX_FILE_BYTES = 64 << 20  # per copy, as on the Mac
 TEXT_MIMES = ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT")
 mac_clip_fallback = None  # (mime, bytes) to hand to wl-copy if we exit while owning the clipboard
+clipboard_dirty = True  # the Linux clipboard changed since share_clipboard last read it
+
+
+def clipboard_changed(*_):
+    global clipboard_dirty
+    clipboard_dirty = True
 
 
 def clip_digest(items, files):
@@ -932,13 +977,15 @@ class RemoteWindow(Gtk.ApplicationWindow):
     def share_clipboard(self):
         """Puts the Linux clipboard on the Mac's, but only if it changed since it last went either way, so
         something copied on the Mac meanwhile isn't overwritten."""
-        global last_clipboard
-        if Gdk.Display.get_default().get_clipboard().is_local():
-            return  # it's what the Mac copied (we set it): the Mac already has it
+        global last_clipboard, clipboard_dirty
+        # unchanged since the last paste: skip reading it again (a few wl-paste runs, and any copied files)
+        if not clipboard_dirty or Gdk.Display.get_default().get_clipboard().is_local():
+            return  # or it's what the Mac copied (we set it): the Mac already has it
         try:
             items, files = clipboard_for_mac()
         except (OSError, subprocess.TimeoutExpired, GLib.Error):
             return
+        clipboard_dirty = False
         if (items or files) and clip_digest(items, files) != last_clipboard:
             last_clipboard = clip_digest(items, files)
             self.send(t="clipboard", items=items, files=files)
@@ -1032,10 +1079,10 @@ def main():
     waiting = False
 
     def activate(a):
-        nonlocal waiting
         css = Gtk.CssProvider()  # Mac windows show without a black backdrop (see RemoteWindow)
         css.load_from_string("window.sw-remote { background: none; }")
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gdk.Display.get_default().get_clipboard().connect("changed", clipboard_changed)
         if a.get_windows():  # launched again: show what's already open
             return a.get_windows()[0].present()
         if not launch:  # the picker and the Connect window are SharedWindows' own: its icon

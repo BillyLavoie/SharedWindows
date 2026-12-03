@@ -1,28 +1,47 @@
 import AppKit
 import CoreGraphics
 
-func startServer(port: UInt16) {
-    let fd = socket(AF_INET, SOCK_STREAM, 0)
-    var yes: Int32 = 1
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = port.bigEndian
-    // localhost only: this port streams windows and injects input, so it is reached through `ssh -L`, never the LAN
-    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-    let bound = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+/// The agent's socket. Only this user can open it (its folder is 0700), so other users and other machines can't
+/// reach it; Linux reaches it through SSH (`ssh -L <local socket>:<this path>`).
+let agentSocket = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".sharedwindows/agent.sock").path
+
+func unixAddress(_ path: String) -> sockaddr_un {
+    var a = sockaddr_un()
+    a.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    a.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &a.sun_path) { $0.copyBytes(from: path.utf8.prefix($0.count - 1)) }
+    return a
+}
+
+/// Runs `f` with the socket address as the `sockaddr` the C calls take.
+func withUnixAddress<T>(_ path: String, _ f: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
+    var a = unixAddress(path)
+    return withUnsafePointer(to: &a) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { f($0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
     }
-    guard fd >= 0, bound == 0, listen(fd, 16) == 0 else { log("bind/listen failed errno=\(errno)"); exit(1) }
-    log("listening on 127.0.0.1:\(port)")
+}
+
+func startServer(path: String) {
+    guard path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) else { log("socket path too long: \(path)"); exit(1) }
+    let dir = (path as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    chmod(dir, 0o700)
+    // a live socket means another copy of the agent is serving: leave it alone; a dead one is left over, remove it
+    let probe = socket(AF_UNIX, SOCK_STREAM, 0)
+    let alive = withUnixAddress(path) { connect(probe, $0, $1) } == 0
+    close(probe)
+    if alive { log("another agent is already listening on \(path)"); exit(1) }
+    unlink(path)
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0, withUnixAddress(path, { bind(fd, $0, $1) }) == 0, chmod(path, 0o600) == 0, listen(fd, 16) == 0
+    else { log("bind/listen failed errno=\(errno)"); exit(1) }
+    log("listening on \(path)")
     Thread.detachNewThread {
         while true {
             let c = accept(fd, nil, nil)
             if c < 0 { continue }
             var one: Int32 = 1
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             Thread.detachNewThread { handle(Conn(fd: c)) }
         }
     }
@@ -31,6 +50,8 @@ func startServer(port: UInt16) {
 final class Conn {
     let fd: Int32
     private var buf = [UInt8]()
+    private var scanned = 0 // bytes of buf already searched for a newline: long lines stay linear
+    private var chunk = [UInt8](repeating: 0, count: 1 << 16)
     private let lock = NSLock()
     private var isClosed = false
 
@@ -38,15 +59,16 @@ final class Conn {
 
     func readLine() -> String? {
         while true {
-            if let i = buf.firstIndex(of: 10) {
+            if let i = buf[scanned...].firstIndex(of: 10) {
                 let line = String(decoding: buf[..<i], as: UTF8.self)
                 buf.removeSubrange(...i)
+                scanned = 0
                 return line
             }
-            var tmp = [UInt8](repeating: 0, count: 4096)
-            let n = read(fd, &tmp, tmp.count)
+            scanned = buf.count
+            let n = read(fd, &chunk, chunk.count)
             if n <= 0 { return nil }
-            buf += tmp[..<n]
+            buf += chunk[..<n]
         }
     }
 
@@ -65,8 +87,15 @@ final class Conn {
         }
     }
 
-    /// Wakes any blocked readLine(); safe to call from any thread, any number of times.
-    func shutdown() { Darwin.shutdown(fd, SHUT_RDWR) }
+    /// Wakes any blocked readLine(); safe to call from any thread, any number of times. Never after close():
+    /// the fd number may already belong to a newer connection.
+    func shutdown() { lock.withLock { if !isClosed { _ = Darwin.shutdown(fd, SHUT_RDWR) } } }
+
+    /// False when a write would block (the network is behind): live video then skips frames instead of lagging.
+    var canWrite: Bool {
+        var p = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        return poll(&p, 1, 0) == 1
+    }
 
     func close() {
         lock.lock(); defer { lock.unlock() }
@@ -264,12 +293,14 @@ func listWindowsJSON() -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
-/// Every normal (layer 0) window of unblocked apps, as `list` reports them.
-func windowEntries() -> [[String: Any]] {
-    let infos = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+/// Every normal (layer 0) window of unblocked apps, as `list` reports them; with `pid`, only that app's
+/// on-screen ones (skipped before the per-window lookups, which are the expensive part).
+func windowEntries(pid: pid_t? = nil) -> [[String: Any]] {
+    let options: CGWindowListOption = pid == nil ? [.optionAll, .excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements]
+    let infos = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
     let wins: [[String: Any]] = infos.compactMap { w in
-        guard (w[kCGWindowLayer as String] as? Int) == 0,
-              !isBlocked(pid: (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0),
+        let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+        guard pid == nil || owner == pid, (w[kCGWindowLayer as String] as? Int) == 0, !isBlocked(pid: owner),
               let bd = w[kCGWindowBounds as String],
               let b = CGRect(dictionaryRepresentation: bd as! CFDictionary),
               b.width > 1, b.height > 1 else { return nil }
