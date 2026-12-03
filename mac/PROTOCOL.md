@@ -18,10 +18,10 @@ Replies with one JSON line, then closes:
 `x, y, w, h` are in points, in global Mac screen coordinates (top-left origin). These are layer-0 (normal app) windows only.
 
 ## `open <app name>`
-Launches the app the way `open -a` does. If the app is already running, it reopens the app's main window. Replies `ok` or `error: ...`, then closes. New windows show up in `list` a moment later.
+Launches the app, like a Dock click. If the app is already running, it reopens the app's main window. Replies `ok` or `error: ...`, then closes. New windows show up in `list` a moment later.
 
 ## `apps`
-Replies with one JSON line listing installed and running apps, then closes: `[{"name":"Messages","running":true}, ...]`. A name is what `open` and `icon` take.
+Replies with one JSON line listing installed and running apps, then closes: `[{"name":"Messages","running":true}, ...]`. A name is the one the app runs under, which is also the `app` of its windows in `list` (BambuStudio.app runs as "Bambu Studio"). `open`, `quit` and `icon` take it; `open` and `icon` also accept the file name.
 
 ## `quit <app name>`
 Asks the running app to quit, the way Cmd+Q does. The app may still ask to save documents. Replies `ok` or `error: ...`.
@@ -30,18 +30,18 @@ Asks the running app to quit, the way Cmd+Q does. The app may still ask to save 
 Replies with the app's icon as a 256×256 PNG, or with `error: ...`, then closes.
 
 ## `stream <id>`
-The agent sends raw **HEVC (H.265) Annex B** (no framing) until either side closes. Details:
-- It starts with a keyframe and repeats VPS/SPS/PPS on every keyframe.
-- Resolution is the window's native pixel size (points × backing scale, rounded to even). When the window resizes, it changes in-stream with a new keyframe.
+The agent sends raw **HEVC (H.265)** or **H.264** Annex B (no framing) until either side closes. The codec is the Mac's setting at the time the stream starts. Every stream starts with its parameter sets, so the first NAL unit tells you the codec: a VPS (type 32) means HEVC, an SPS (type 7) means H.264. Details:
+- It starts with a keyframe and repeats the parameter sets (VPS/SPS/PPS) on every keyframe.
+- Resolution is the window's native pixel size (points × backing scale, rounded to even). With H.264, windows over 4096 px on a side or 36,864 macroblocks are scaled down, keeping their shape, so don't derive the window's size in points from the video. When the window resizes, it changes in-stream with a new keyframe.
 - Frames arrive only when the window content changes, so a static window sends nothing after the first frame.
 - The window's content is captured even when it is covered. The stream pauses while the window is minimized.
 
 To test it:
 
-    (echo "stream 1234"; cat) | nc 127.0.0.1 7878 | ffplay -f hevc -fflags nobuffer -flags low_delay -probesize 32 -
+    (echo "stream 1234"; cat) | nc 127.0.0.1 7878 | ffplay -fflags nobuffer -flags low_delay -probesize 32 -
 
 ## `input <id>`
-The client sends JSON lines. Coordinates are points relative to the window's top-left corner, including the title bar, which is the same area the video shows.
+The client sends JSON lines. `x`/`y` are **fractions** (0–1) of the window, from its top-left corner including the title bar, which is the same area the video shows. That keeps input independent of the video's resolution.
 
 | message | effect |
 |---|---|
@@ -57,7 +57,7 @@ The client sends JSON lines. Coordinates are points relative to the window's top
 
 The agent also writes events back on the input connection, as JSON lines. They report the window's menus, dropdowns, popovers and tooltips, which macOS draws as separate windows:
 
-    {"t":"popup","id":5678,"x":300,"y":120,"w":371,"h":595}   appeared or moved (points, relative to this window)
+    {"t":"popup","id":5678,"x":300,"y":120,"w":371,"h":595,"pw":1000,"ph":800}   appeared or moved (points, relative to this window; pw/ph = this window's size)
     {"t":"popup_closed","id":5678}
 
 `x, y, w, h` cover only the part of the popup that lies over this window. Open `stream <popup id> <this window id>` to get video of exactly that part. Its background shows only this window, so it can be drawn on top of the window's video as is. Popups need no input connection. Clicks on the window at a popup's position land on the popup on the Mac, because it is on top there.

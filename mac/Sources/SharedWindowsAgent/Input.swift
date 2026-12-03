@@ -8,7 +8,7 @@ func _AXUIElementGetWindow(_ el: AXUIElement, _ id: UnsafeMutablePointer<CGWindo
 private let defiPath = "/Applications/Defi.app/Contents/MacOS/defi"
 /// Installed *and* running; checked live so quitting or launching Defi needs no agent restart.
 private var defiAvailable: Bool {
-    !NSRunningApplication.runningApplications(withBundleIdentifier: "com.qeude.defi").isEmpty
+    Prefs.useDefi && !NSRunningApplication.runningApplications(withBundleIdentifier: "com.qeude.defi").isEmpty
         && FileManager.default.isExecutableFile(atPath: defiPath)
 }
 
@@ -101,9 +101,12 @@ final class InputTarget {
         guard isTopLevel else { return }
         Thread.detachNewThread { [self] in
             var known: [CGWindowID: CGRect] = [:]
+            var parentSize = CGSize.zero
             while !done {
                 var now: [CGWindowID: CGRect] = [:]
-                if let parent = windowBounds(windowID), let pid = windowPID(windowID) {
+                let parent = windowBounds(windowID) ?? .zero
+                if parent.size != parentSize { parentSize = parent.size; known = [:] } // popups are placed by it: resend
+                if parent.width > 0, let pid = windowPID(windowID) {
                     let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
                     for w in infos {
                         guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
@@ -118,7 +121,8 @@ final class InputTarget {
                 }
                 var events: [[String: Any]] = []
                 for (id, r) in now where known[id] != r {
-                    events.append(["t": "popup", "id": id, "x": r.minX, "y": r.minY, "w": r.width, "h": r.height])
+                    events.append(["t": "popup", "id": id, "x": r.minX, "y": r.minY, "w": r.width, "h": r.height,
+                                   "pw": parentSize.width, "ph": parentSize.height]) // the window's size, to place it by
                 }
                 for id in known.keys where now[id] == nil { events.append(["t": "popup_closed", "id": id]) }
                 for e in events {
@@ -131,6 +135,7 @@ final class InputTarget {
     }
 
     func handle(_ line: String) {
+        guard !isBlocked(window: windowID) else { return } // the app may get blocked mid-session
         guard let m = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
               let t = m["t"] as? String else { log("input \(windowID): bad message \(line.prefix(200))"); return }
         let num = { (k: String) in (m[k] as? NSNumber)?.doubleValue ?? 0 }
@@ -140,7 +145,8 @@ final class InputTarget {
             focus()
         case "move", "down", "up", "scroll":
             guard let b = windowBounds(windowID) else { return }
-            let p = CGPoint(x: b.minX + num("x"), y: b.minY + num("y"))
+            // fractions of the window, so the client never needs the window's size or the video's resolution
+            let p = CGPoint(x: b.minX + num("x") * b.width, y: b.minY + num("y") * b.height)
             if t == "scroll" {
                 let e = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2,
                                 wheel1: Int32(num("dy")), wheel2: Int32(num("dx")), wheel3: 0)

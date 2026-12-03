@@ -35,12 +35,13 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     private var session: VTCompressionSession?
     private var encW = 0, encH = 0
     private var forceKey = true
-    private var scale: CGFloat = 2
+    var scale: CGFloat = 2
     private var sizeTimer: DispatchSourceTimer?
     private var filter: SCContentFilter?
     private var loggedEncodeError = false
     private var stopped = false
     private var floated = false
+    let codec = Prefs.codec // fixed per stream; the client recognises it from the first NAL unit
     private var displayOrigin: CGPoint? // set when capturing a popup as a screen region
 
     let parentID: CGWindowID? // for popups: only the part over this window is captured
@@ -90,9 +91,8 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
                     name = win.owningApplication?.applicationName ?? "?"
                 }
                 scale = CGFloat(filter.pointPixelScale)
-                config.width = even(size.width * scale)
-                config.height = even(size.height * scale)
-                config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+                (config.width, config.height) = videoSize(size)
+                config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(Prefs.maxFPS))
                 config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 config.showsCursor = false // the Linux side draws its own cursor
                 config.queueDepth = 5
@@ -162,9 +162,10 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Keep capture at native pixel size when the window is resized (from either side), instead of scaling.
     private func followWindowSize() {
+        if isBlocked(window: windowID) { conn.shutdown(); return } // blocked while being shared: stop now
         guard let stream, !stopped,
               let b = displayOrigin == nil ? windowBounds(windowID) : popupRect(windowID, over: parentID) else { return }
-        let w = even(b.width * scale), h = even(b.height * scale)
+        let (w, h) = videoSize(b.size)
         let src = displayOrigin.map { b.offsetBy(dx: -$0.x, dy: -$0.y) } // popups: follow them if they move
         guard w != config.width || h != config.height || (src != nil && src != config.sourceRect) else { return }
         log("stream \(windowID): window now \(w)x\(h) px, restarting capture")
@@ -183,11 +184,12 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
     private func makeEncoder(_ w: Int, _ h: Int) -> Bool {
         if let s = session { VTCompressionSessionInvalidate(s); session = nil }
         var s: VTCompressionSession?
-        // HEVC, not H.264: H.264 tops out near 4096 px wide, and a big Retina window is 5120+
+        // HEVC by default: H.264 tops out near 4096 px, so big Retina windows are scaled down for it (videoSize)
         var st = noErr
         for spec in [[kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true] as CFDictionary, nil] {
             st = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
-                                            codecType: kCMVideoCodecType_HEVC, encoderSpecification: spec,
+                                            codecType: codec == "h264" ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC,
+                                            encoderSpecification: spec,
                                             imageBufferAttributes: nil, compressedDataAllocator: nil,
                                             outputCallback: nil, refcon: nil, compressionSessionOut: &s)
             if st == noErr { break }
@@ -195,9 +197,9 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         guard st == noErr, let s else { log("stream \(windowID): encoder create failed \(st)"); return false }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: codec == "h264" ? kVTProfileLevel_H264_ConstrainedHigh_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
         // ~3 bits per pixel per second: a 5K window gets ~33 Mbps so animated content stays sharp; LAN-friendly cap
-        let bitrate = min(40_000_000, max(8_000_000, w * h * 3))
+        let bitrate = min(Prefs.maxMbps * 1_000_000, max(Prefs.minMbps * 1_000_000, w * h * 3))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 10 as CFNumber)
         session = s; encW = w; encH = h; forceKey = true
@@ -211,16 +213,15 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         let notSync = ((CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]])?
             .first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
         if !notSync, let fmt = CMSampleBufferGetFormatDescription(sb) {
-            var count = 0 // VPS, SPS, PPS: resent on every keyframe so a decoder can join at any keyframe
-            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil,
-                                                               parameterSetSizeOut: nil, parameterSetCountOut: &count,
-                                                               nalUnitHeaderLengthOut: nil)
+            // (VPS,) SPS, PPS: resent on every keyframe so a decoder can join at any keyframe
+            let parameterSet = codec == "h264" ? CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+                                               : CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+            var count = 0
+            _ = parameterSet(fmt, 0, nil, nil, &count, nil)
             for i in 0..<count {
                 var ptr: UnsafePointer<UInt8>?
                 var size = 0
-                if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &ptr,
-                                                                     parameterSetSizeOut: &size, parameterSetCountOut: nil,
-                                                                     nalUnitHeaderLengthOut: nil) == noErr, let ptr {
+                if parameterSet(fmt, i, &ptr, &size, nil, nil) == noErr, let ptr {
                     out += startCode
                     out.append(ptr, count: size)
                 }
@@ -237,3 +238,16 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
 }
 
 private func even(_ v: CGFloat) -> Int { max(2, Int(v.rounded()) & ~1) }
+
+extension WindowStream {
+    /// Video size in pixels for a window size in points: native Retina pixels, except that H.264 encoders stop
+    /// at 4096 px a side and 36,864 macroblocks a frame (level 5.2), so larger windows are scaled down for it.
+    func videoSize(_ points: CGSize) -> (Int, Int) {
+        var w = points.width * scale, h = points.height * scale
+        guard codec == "h264" else { return (even(w), even(h)) }
+        let f = min(1, 4096 / w, 4096 / h)
+        w *= f; h *= f
+        while (CGFloat(even(w)) / 16).rounded(.up) * (CGFloat(even(h)) / 16).rounded(.up) > 36864 { w *= 0.99; h *= 0.99 }
+        return (even(w), even(h))
+    }
+}

@@ -17,7 +17,6 @@ from gi.repository import Gdk, GLib, Gst, Gtk, Pango
 
 HOST = os.environ.get("SW_SSH_HOST", "mbp")
 PORT = 7878
-DECODER = os.environ.get("SW_DECODER", "vah265dec")  # hardware decode; SW_DECODER=avdec_h265 for software
 
 # Linux -> Mac modifiers. Ctrl acts as Cmd so Ctrl+C/V/N/W do what you expect, and Super stays free for niri.
 MODIFIERS = {
@@ -52,7 +51,26 @@ def fit(widget_w, widget_h, video_w, video_h):
     return s, (widget_w - video_w * s) / 2, (widget_h - video_h * s) / 2
 
 
+def stream_codec(data):
+    """"h264" or "h265" from the stream's first NAL unit (the agent starts every stream with its parameter
+    sets), or None if more data is needed."""
+    i = data.find(b"\x00\x00\x01")
+    if i < 0 or i + 3 >= len(data):
+        return None
+    nal = data[i + 3]
+    return "h264" if nal & 0x1F == 7 else "h265" if (nal >> 1) & 0x3F == 32 else None  # SPS / VPS
+
+
+def decoder_for(codec):
+    """$SW_DECODER, else the first installed of: VA-API hardware, software (libav), whatever decodebin finds."""
+    if os.environ.get("SW_DECODER"):
+        return os.environ["SW_DECODER"]
+    return next((d for d in (f"va{codec}dec", f"avdec_{codec}") if Gst.ElementFactory.find(d)), "decodebin")
+
+
 def selftest():
+    assert stream_codec(b"\x00\x00\x00\x01\x67\x64") == "h264" and stream_codec(b"\x00\x00\x00\x01\x40\x01") == "h265"
+    assert stream_codec(b"\x00\x00") is None
     assert mac_keycode("Control_L", None) == 55 and mac_keycode("Return", None) == 36
     assert mac_keycode("a", "a") == 0 and mac_keycode("n", "n") == 45 and mac_keycode("c", "c") == 8
     assert mac_keycode("v", "v") == 9 and mac_keycode("b", "b") == 11 and mac_keycode("slash", "/") == 44
@@ -62,6 +80,7 @@ def selftest():
     assert app_id("Visual Studio Code") == "sharedwindows.visual_studio_code" and app_id("1Password") == "sharedwindows._1password"
     assert not is_real_window({"regular": False, "w": 800, "h": 600, "onscreen": True})
     assert is_real_window({"w": 800, "h": 600, "onscreen": True})
+    assert same_app("BambuStudio", "Bambu Studio") and not same_app("Mail", "Messages")
     assert desktop_quote('a "b" $c') == '"a \\"b\\" \\$c"' and slug("Visual Studio Code") == "visual-studio-code"
     assert [w["id"] for w in app_windows("messages", [
         {"id": 1, "app": "Messages", "w": 800, "h": 600, "onscreen": True},
@@ -105,9 +124,15 @@ def is_real_window(w):
     return w.get("regular", True) and w["onscreen"] and w["w"] >= 100 and w["h"] >= 60
 
 
+def same_app(a, b):
+    """Names compared without case, spaces or punctuation: an app's file name and the name it runs under
+    can differ ("BambuStudio" vs "Bambu Studio"), and launcher entries may hold either."""
+    return re.sub(r"\W", "", a.lower()) == re.sub(r"\W", "", b.lower())
+
+
 def app_windows(name, wins):
     """An app's usable windows; none means find_or_launch asks the Mac to (re)open the app."""
-    return [w for w in wins if w["app"].lower() == name.lower() and is_real_window(w)]
+    return [w for w in wins if same_app(w["app"], name) and is_real_window(w)]
 
 
 def find_or_launch(name):
@@ -116,12 +141,12 @@ def find_or_launch(name):
         return wins
     reply = connect(f"open {name}").recv(4096).decode().strip()
     if reply != "ok":
-        sys.exit(reply)
-    for _ in range(75):  # launching an app can take a few seconds
+        raise RuntimeError(reply)
+    for _ in range(300):  # big apps (e.g. Bambu Studio) can take a while to show their first window
         time.sleep(0.2)
         if wins := app_windows(name, list_windows()):
             return wins
-    sys.exit(f"{name} opened on the Mac but showed no window")
+    raise RuntimeError(f"{name} opened on the Mac but showed no window within a minute")
 
 
 def slug(name):
@@ -336,17 +361,13 @@ class Remote:
     """One Mac window drawn into a Gtk.Picture: its video stream, plus its input connection for the pointer."""
 
     def __init__(self, wid, scale, points, on_end, on_event=None, content_fit=Gtk.ContentFit.CONTAIN, parent_id=None):
-        self.wid, self.scale, self.points = wid, scale, points  # points: Mac size until the first frame says otherwise
+        self.wid, self.scale = wid, scale
+        self.points = points  # the Mac window's shape, until the video gives it
         self.closed = False
-        self.pipeline = Gst.parse_launch(
-            "appsrc name=src is-live=true do-timestamp=true format=time "
-            "caps=video/x-h265,stream-format=byte-stream,alignment=none "
-            f"! h265parse ! {DECODER} ! videoconvert ! gtk4paintablesink name=sink sync=false")
-        self.src = self.pipeline.get_by_name("src")
-        self.picture = Gtk.Picture(paintable=self.pipeline.get_by_name("sink").props.paintable,
-                                   content_fit=content_fit, can_shrink=True, hexpand=True, vexpand=True)
+        self.pipeline = None  # built once the stream's first bytes show the codec
+        self.on_paintable = None
+        self.picture = Gtk.Picture(content_fit=content_fit, can_shrink=True, hexpand=True, vexpand=True)
         self.picture.set_cursor(Gdk.Cursor.new_from_name("default"))
-        self.pipeline.set_state(Gst.State.PLAYING)
         # popups (parent_id set) are video only: their clicks go through the parent window's input
         self.input = connect(f"input {wid}") if parent_id is None else None
         self.stream = connect(f"stream {wid} {parent_id}" if parent_id else f"stream {wid}")
@@ -366,7 +387,23 @@ class Remote:
         scroll.connect("scroll", self.on_scroll)
         self.picture.add_controller(scroll)
 
+    def start_pipeline(self, codec, ready):
+        if not self.closed:
+            parse = "h264parse" if codec == "h264" else "h265parse"
+            self.pipeline = Gst.parse_launch(
+                "appsrc name=src is-live=true do-timestamp=true format=time "
+                f"caps=video/x-{codec},stream-format=byte-stream,alignment=none "
+                f"! {parse} ! {decoder_for(codec)} ! videoconvert ! gtk4paintablesink name=sink sync=false")
+            paintable = self.pipeline.get_by_name("sink").props.paintable
+            self.picture.set_paintable(paintable)
+            if self.on_paintable:
+                self.on_paintable(paintable)
+            self.pipeline.set_state(Gst.State.PLAYING)
+        ready.set()
+        return GLib.SOURCE_REMOVE
+
     def pump_video(self, on_end):
+        head = b""
         while True:
             try:
                 data = self.stream.recv(1 << 20)
@@ -374,7 +411,17 @@ class Remote:
                 data = b""
             if not data:
                 break
-            self.src.emit("push-buffer", Gst.Buffer.new_wrapped(data))
+            if not self.pipeline:
+                head += data
+                if not (codec := stream_codec(head)):
+                    continue
+                ready = threading.Event()
+                GLib.idle_add(self.start_pipeline, codec, ready)  # GTK objects live on the main thread
+                ready.wait()
+                if not self.pipeline:
+                    break  # closed meanwhile
+                data = head
+            self.pipeline.get_by_name("src").emit("push-buffer", Gst.Buffer.new_wrapped(data))
         if not self.closed:
             GLib.idle_add(on_end)  # the Mac window closed (or the agent went away)
 
@@ -393,17 +440,19 @@ class Remote:
         except OSError:
             pass
 
-    def layout(self):
-        """(scale, x offset, y offset) mapping Mac points to picture coordinates."""
+    def video_rect(self):
+        """(x, y, width, height) of the video inside the picture. Only the video's shape matters: its
+        resolution may be scaled (H.264 caps big windows), so nothing here assumes pixels per point."""
         p = self.picture.get_paintable()
-        if p.get_intrinsic_width() > 0:
-            self.points = (p.get_intrinsic_width() / self.scale, p.get_intrinsic_height() / self.scale)
-        return fit(self.picture.get_width() or 1, self.picture.get_height() or 1, *self.points)
+        vw, vh = (p.get_intrinsic_width(), p.get_intrinsic_height()) if p and p.get_intrinsic_width() > 0 else self.points
+        s, ox, oy = fit(self.picture.get_width() or 1, self.picture.get_height() or 1, vw, vh)
+        return ox, oy, vw * s, vh * s
 
     def to_mac(self, x, y):
-        s, ox, oy = self.layout()
+        """Pointer position as fractions of the Mac window."""
+        ox, oy, w, h = self.video_rect()
         self.last_pointer = (x, y)
-        return {"x": round((x - ox) / s, 1), "y": round((y - oy) / s, 1)}
+        return {"x": round((x - ox) / w, 5), "y": round((y - oy) / h, 5)}
 
     def mouse(self, kind, gesture, n, x, y):
         if self.picture.get_focusable():
@@ -426,7 +475,8 @@ class Remote:
                 s.close()
             except OSError:
                 pass
-        self.pipeline.set_state(Gst.State.NULL)
+        if self.pipeline:
+            self.pipeline.set_state(Gst.State.NULL)
 
 
 class Popup:
@@ -448,13 +498,14 @@ class Popup:
         pic.set_hexpand(False)
         pic.set_vexpand(False)
         pic.set_visible(False)  # until the first frame: an empty popup would flash black
-        self.first_frame = pic.get_paintable().connect("invalidate-size", lambda *_: pic.set_visible(True))
+        self.remote.on_paintable = lambda p: p.connect("invalidate-size", lambda *_: pic.set_visible(True))
         parent.overlay.add_overlay(pic)
         self.place(ev)
 
     def place(self, ev):
         self.remote.points = (ev["w"], ev["h"])
-        s, ox, oy = self.parent.remote.layout()
+        ox, oy, vw, _ = self.parent.remote.video_rect()
+        s = vw / ev["pw"]  # screen pixels per Mac point, from the window's width in points
         pic = self.remote.picture
         w, h = max(1, round(ev["w"] * s)), max(1, round(ev["h"] * s))
         pic.set_size_request(w, h)
@@ -592,8 +643,9 @@ def main():
             if is_real_window(w):
                 print(f"{w['id']:>7}  {w['app']:<20} {w['title'][:60]}")
         return
-    if len(args) == 2 and args[0] == "--app":
-        picked = find_or_launch(args[1])
+    launch = args[1] if len(args) == 2 and args[0] == "--app" else None
+    if launch:
+        picked = []  # filled once the app has a window, from inside the main loop (see activate)
     elif args:
         terms = [a.lower() for a in args]
         picked = [w for w in list_windows() if is_real_window(w) and any(
@@ -603,13 +655,39 @@ def main():
 
     Gst.init(None)
 
+    waiting = False
+
     def activate(a):
+        nonlocal waiting
         if a.get_windows():  # launched again: show what's already open
             return a.get_windows()[0].present()
+        if launch and not waiting:
+            # wait for the app's window off the main loop, so a second launch meanwhile gets an answer over D-Bus
+            waiting = True
+            a.hold()
+            threading.Thread(target=wait_for_app, args=(a,), daemon=True).start()
+            return
+        if launch:
+            return  # launched again while still waiting
         if picked is None:
             Picker(a).present()
         for w in picked or []:
             RemoteWindow(a, w).present()
+    def wait_for_app(a):
+        try:
+            wins, error = find_or_launch(launch), None
+        except (RuntimeError, OSError) as e:
+            wins, error = [], str(e)
+        GLib.idle_add(opened, a, wins, error)
+
+    def opened(a, wins, error):
+        if error:
+            print(error, file=sys.stderr)
+            subprocess.run(["notify-send", "-a", "SharedWindows", f"{launch} (Mac)", error], check=False)
+        for w in wins:
+            RemoteWindow(a, w).present()
+        a.release()  # with no window opened, this ends the app
+
     app.connect("activate", activate)
     app.run([])
 

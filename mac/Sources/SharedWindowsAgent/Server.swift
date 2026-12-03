@@ -81,6 +81,12 @@ func handle(_ c: Conn) {
     let id = parts.count >= 2 ? CGWindowID(parts[1]) : nil
     let parent = parts.count >= 3 ? CGWindowID(parts[2]) : nil
     switch (parts.first, id) {
+    case ("stream", let id?) where isBlocked(window: id), ("input", let id?) where isBlocked(window: id):
+        c.write(Data("error: blocked\n".utf8))
+    case ("icon", _) where isBlocked(appNamed: String(first.dropFirst(5))),
+         ("open", _) where isBlocked(appNamed: String(first.dropFirst(5))),
+         ("quit", _) where isBlocked(appNamed: String(first.dropFirst(5))):
+        c.write(Data("error: blocked\n".utf8))
     case ("list", _):
         c.write(Data((listWindowsJSON() + "\n").utf8))
     case ("icon", _) where first.count > 5:
@@ -97,13 +103,16 @@ func handle(_ c: Conn) {
         apps.forEach { $0.terminate() }
         c.write(Data((apps.isEmpty ? "error: \(name) is not running\n" : "ok\n").utf8))
     case ("open", _) where first.count > 5:
-        // launch (or, if running, reopen the main window of) an app by name, like `open -a Messages`
+        // launch, or if running reopen its main window (like a Dock click); by URL, since names can differ from files
         let name = String(first.dropFirst(5))
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        p.arguments = ["-a", name] // argument array, no shell: the name is never interpreted
-        do { try p.run(); p.waitUntilExit() } catch { log("open \(name): \(error)") }
-        c.write(Data((p.terminationStatus == 0 ? "ok\n" : "error: no Mac app named \(name)\n").utf8))
+        guard let url = appURL(named: name) else { c.write(Data("error: no Mac app named \(name)\n".utf8)); return }
+        let done = DispatchSemaphore(value: 0)
+        var failure: Error?
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, err in
+            failure = err; done.signal()
+        }
+        _ = done.wait(timeout: .now() + 30)
+        c.write(Data((failure.map { "error: \($0.localizedDescription)\n" } ?? "ok\n").utf8))
     case ("stream", let id?):
         let s = WindowStream(windowID: id, parentID: parent, conn: c)
         s.start()
@@ -122,26 +131,46 @@ func handle(_ c: Conn) {
 let appDirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities",
                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
 
-/// Installed apps (by the name `open -a` takes) and whether each is running, for the client's app search.
-func appsJSON() -> String {
-    let running = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-        .compactMap { $0.localizedName })
-    var names = running
-    for dir in appDirs {
-        for f in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where f.hasSuffix(".app") {
-            names.insert(String(f.dropLast(4)))
-        }
+func installedApps() -> [URL] {
+    appDirs.flatMap { dir in
+        ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
+            .filter { $0.hasSuffix(".app") }.map { URL(fileURLWithPath: "\(dir)/\($0)") }
     }
+}
+
+/// The name an app runs (and titles its windows' owner) under, which can differ from its file name:
+/// BambuStudio.app runs as "Bambu Studio".
+func runName(_ app: URL) -> String {
+    let b = Bundle(url: app)
+    return (b?.localizedInfoDictionary?["CFBundleDisplayName"] ?? b?.infoDictionary?["CFBundleDisplayName"]
+            ?? b?.infoDictionary?["CFBundleName"]) as? String ?? app.deletingPathExtension().lastPathComponent
+}
+
+/// Finds an app by the name it runs under (or its file name): running first, then installed.
+func appURL(named name: String) -> URL? {
+    let n = name.lowercased()
+    if let url = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName?.lowercased() == n })?.bundleURL {
+        return url
+    }
+    return installedApps().first {
+        runName($0).lowercased() == n || $0.deletingPathExtension().lastPathComponent.lowercased() == n
+    }
+}
+
+/// Installed and running apps, by the name they run under, and whether each is running, for the app search.
+func appsJSON() -> String {
+    let blocked = Set(Prefs.blocked)
+    let regular = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+    let running = Set(regular.compactMap(\.localizedName))
+    let names = Set(regular.filter { !blocked.contains($0.bundleIdentifier ?? "") }.compactMap(\.localizedName))
+        .union(installedApps().filter { !blocked.contains(Bundle(url: $0)?.bundleIdentifier ?? "") }.map(runName))
     let apps = names.sorted { $0.lowercased() < $1.lowercased() }.map { ["name": $0, "running": running.contains($0)] }
     return String(decoding: (try? JSONSerialization.data(withJSONObject: apps)) ?? Data("[]".utf8), as: UTF8.self)
 }
 
 /// The app's icon as a 256x256 PNG. Finds the app by its display name, running or installed.
 func appIconPNG(_ name: String) -> Data? {
-    let running = NSWorkspace.shared.runningApplications.first { $0.localizedName?.lowercased() == name.lowercased() }
-    let fm = FileManager.default
-    guard let path = running?.bundleURL?.path
-            ?? appDirs.map({ "\($0)/\(name).app" }).first(where: { fm.fileExists(atPath: $0) }) else { return nil }
+    guard let path = appURL(named: name)?.path else { return nil }
     let icon = NSWorkspace.shared.icon(forFile: path)
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256, bitsPerSample: 8,
                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -221,6 +250,7 @@ func listWindowsJSON() -> String {
     let infos = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     let wins: [[String: Any]] = infos.compactMap { w in
         guard (w[kCGWindowLayer as String] as? Int) == 0,
+              !isBlocked(pid: (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0),
               let bd = w[kCGWindowBounds as String],
               let b = CGRect(dictionaryRepresentation: bd as! CFDictionary),
               b.width > 1, b.height > 1 else { return nil }

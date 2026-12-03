@@ -22,7 +22,9 @@ if !AXIsProcessTrusted() {
     AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
 }
 
+Prefs.register()
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+let statusMenu = StatusMenu() // kept alive for the app's lifetime
 startServer(port: 7878)
 app.run()
