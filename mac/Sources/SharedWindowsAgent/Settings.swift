@@ -50,8 +50,20 @@ final class StatusMenu: NSObject {
 
     @objc private func openSettings() {
         if settingsWindow == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
-            w.title = "SharedWindows Settings"
+            // toolbar tabs, like the system's own Settings windows (a SwiftUI TabView draws a segmented bar)
+            let tabs = NSTabViewController()
+            tabs.tabStyle = .toolbar
+            for (title, icon, view) in [("General", "gearshape", AnyView(GeneralSettings())),
+                                        ("Blocked Apps", "hand.raised", AnyView(BlockedAppsSettings()))] {
+                let host = NSHostingController(rootView: view)
+                host.sizingOptions = .preferredContentSize // the window takes each tab's size instead of keeping its own
+                let item = NSTabViewItem(viewController: host)
+                item.label = title
+                item.image = NSImage(systemSymbolName: icon, accessibilityDescription: title)
+                tabs.addTabViewItem(item)
+            }
+            let w = NSWindow(contentViewController: tabs)
+            w.toolbarStyle = .preference
             w.isReleasedWhenClosed = false
             w.center()
             settingsWindow = w
@@ -68,52 +80,54 @@ final class StatusMenu: NSObject {
     }
 }
 
-struct SettingsView: View {
+struct GeneralSettings: View {
     @AppStorage("codec") private var codec = "hevc"
     @AppStorage("minMbps") private var minMbps = 8
     @AppStorage("maxMbps") private var maxMbps = 40
     @AppStorage("maxFPS") private var maxFPS = 60
     @AppStorage("useDefi") private var useDefi = true
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Codec", selection: $codec) {
+                    Text("HEVC (H.265)").tag("hevc"); Text("H.264").tag("h264")
+                }
+                Picker("Maximum frame rate", selection: $maxFPS) {
+                    Text("30 fps").tag(30); Text("60 fps").tag(60); Text("120 fps").tag(120)
+                }
+                Stepper("Minimum bitrate: \(minMbps) Mbps", value: $minMbps, in: 1...maxMbps)
+                Stepper("Maximum bitrate: \(maxMbps) Mbps", value: $maxMbps, in: max(minMbps, 5)...200, step: 5)
+            } header: {
+                Text("Video")
+            } footer: {
+                Text("HEVC is sharper per bit and keeps big Retina windows at full resolution; pick H.264 for Linux machines that can't decode HEVC (H.264 scales windows larger than 4096 px down). Bitrate scales with window size within the range: higher keeps animated content sharper but needs a faster network. Changes apply to windows opened afterwards.")
+                    .foregroundStyle(.secondary)
+            }
+            Section("General") {
+                Toggle("Launch at login", isOn: $launchAtLogin)
+                    .onChange(of: launchAtLogin) { _, on in
+                        do { try on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
+                        catch { log("launch at login: \(error)"); launchAtLogin = !on }
+                    }
+                Toggle("Float shared windows in Defi (when it's running)", isOn: $useDefi)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 560, height: 540)
+    }
+}
+
+struct BlockedAppsSettings: View {
     @State private var blocked = Prefs.blocked
     @State private var runningSel: String?
     @State private var blockedSel: String?
 
     var body: some View {
-        TabView {
-            Form {
-                Section {
-                    Picker("Codec", selection: $codec) {
-                        Text("HEVC (H.265)").tag("hevc"); Text("H.264").tag("h264")
-                    }
-                    Picker("Maximum frame rate", selection: $maxFPS) {
-                        Text("30 fps").tag(30); Text("60 fps").tag(60); Text("120 fps").tag(120)
-                    }
-                    Stepper("Minimum bitrate: \(minMbps) Mbps", value: $minMbps, in: 1...maxMbps)
-                    Stepper("Maximum bitrate: \(maxMbps) Mbps", value: $maxMbps, in: max(minMbps, 5)...200, step: 5)
-                } header: {
-                    Text("Video")
-                } footer: {
-                    Text("HEVC is sharper per bit and keeps big Retina windows at full resolution; pick H.264 for Linux machines that can't decode HEVC (H.264 scales windows larger than 4096 px down). Bitrate scales with window size within the range: higher keeps animated content sharper but needs a faster network. Changes apply to windows opened afterwards.")
-                        .foregroundStyle(.secondary)
-                }
-                Section("General") {
-                    Toggle("Launch at login", isOn: $launchAtLogin)
-                        .onChange(of: launchAtLogin) { _, on in
-                            do { try on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
-                            catch { log("launch at login: \(error)"); launchAtLogin = !on }
-                        }
-                    Toggle("Float shared windows in Defi (when it's running)", isOn: $useDefi)
-                }
-            }
-            .formStyle(.grouped)
-            .tabItem { Label("General", systemImage: "gearshape") }
-
-            blockedTab
-                .padding()
-                .tabItem { Label("Blocked Apps", systemImage: "hand.raised") }
-        }
-        .frame(width: 600, height: 440)
+        blockedTab
+            .padding(20)
+            .frame(width: 560, height: 420)
     }
 
     private var runningApps: [String] {
