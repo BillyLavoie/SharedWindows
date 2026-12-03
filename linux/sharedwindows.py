@@ -537,7 +537,19 @@ class RemoteWindow(Gtk.ApplicationWindow):
         self.picture = self.remote.picture
         self.picture.set_focusable(True)
         self.overlay = Gtk.Overlay(child=self.picture)  # popups (menus) are drawn on top of the window here
-        self.set_child(self.overlay)
+        # the video area takes the Mac window's exact shape; around it (and in its rounded corners) the window is
+        # transparent rather than black
+        self.frame = Gtk.AspectFrame(child=self.overlay, ratio=info["w"] / info["h"], obey_child=False)
+        self.set_child(self.frame)
+        self.add_css_class("sw-remote")
+        self.overlay.set_name(f"sw{info['id']}")
+        self.overlay.set_overflow(Gtk.Overflow.HIDDEN)  # clips the video and popups to the rounded corners
+        self.radius, self.radius_css = None, Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.radius_css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.remote.on_paintable = lambda p: p.connect(
+            "invalidate-size", lambda p: p.get_intrinsic_height() > 0 and self.frame.set_ratio(
+                p.get_intrinsic_width() / p.get_intrinsic_height()))
 
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)  # before GTK's Tab/focus keys
         keys.connect("key-pressed", lambda c, kv, code, st: self.key(kv, True))
@@ -561,6 +573,8 @@ class RemoteWindow(Gtk.ApplicationWindow):
             p.close()
         elif ev.get("t") == "window" and ev["id"] not in open_windows and is_real_window(ev):
             RemoteWindow(self.get_application(), ev, parent=self).present()
+        elif ev.get("t") == "window_closed" and (w := open_windows.get(ev["id"])):
+            w.close()
         return GLib.SOURCE_REMOVE
 
     def key(self, keyval, down):
@@ -611,8 +625,22 @@ class RemoteWindow(Gtk.ApplicationWindow):
             self.release_mods()
 
     # --- size: make the Mac window match this one, so the video is pixel-exact ---
+    def update_corners(self):
+        """Rounds the video's corners like the Mac window's (~16 points), at the size it's shown here.
+        shortcut: points are estimated from the video's width, so an H.264-downscaled window gets slightly
+        rounder corners; fine until someone notices."""
+        p = self.picture.get_paintable()
+        if not p or p.get_intrinsic_width() <= 0:
+            return
+        r = round(16 * self.picture.get_width() / (p.get_intrinsic_width() / self.remote.scale))
+        if r != self.radius:
+            self.radius = r
+            self.radius_css.load_from_string(f"#sw{self.info['id']} {{ border-radius: {r}px; }}")
+
     def track_size(self):
-        size = (self.picture.get_width(), self.picture.get_height())
+        self.update_corners()
+        # the space we have, not the video's current shape, so the Mac window can take a new shape
+        size = (self.frame.get_width(), self.frame.get_height())
         # send once the size has held still for a tick, so a drag-resize sends one request, not dozens
         if size[0] > 0 and size == self.seen_size and size != self.sent_size:
             self.sent_size = size
@@ -624,6 +652,7 @@ class RemoteWindow(Gtk.ApplicationWindow):
 
     def on_close(self, *_):
         open_windows.pop(self.info["id"], None)
+        Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(), self.radius_css)
         self.release_mods()
         for p in self.popups.values():
             p.close()
@@ -666,6 +695,9 @@ def main():
 
     def activate(a):
         nonlocal waiting
+        css = Gtk.CssProvider()  # Mac windows show without a black backdrop (see RemoteWindow)
+        css.load_from_string("window.sw-remote { background: none; }")
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         if a.get_windows():  # launched again: show what's already open
             return a.get_windows()[0].present()
         if launch and not waiting:

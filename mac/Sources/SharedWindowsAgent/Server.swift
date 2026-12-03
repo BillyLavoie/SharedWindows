@@ -221,9 +221,19 @@ func menuFrame(_ popup: CGWindowID, _ b: CGRect) -> CGRect? {
 
 /// The part of a popup (menu) that lies over its parent window, in global coordinates. For menus, only the
 /// menu itself: its margins would show the window beneath from a second, out-of-sync stream (e.g. animated backgrounds).
+private let menusLock = NSLock()
+private var knownMenus = Set<CGWindowID>() // popups once trimmed to a menu frame
+
 func popupRect(_ popup: CGWindowID, over parent: CGWindowID?) -> CGRect? {
     guard var b = windowBounds(popup) else { return nil }
-    if let m = menuFrame(popup, b) { b = b.intersection(m) }
+    if let m = menuFrame(popup, b) {
+        b = b.intersection(m)
+        menusLock.withLock { _ = knownMenus.insert(popup) }
+    } else if menusLock.withLock({ knownMenus.contains(popup) }) {
+        // a closing menu leaves Accessibility before its window fades out: treat it as gone, rather than
+        // falling back to the whole window, shadow margins and all, which flashed as a zoomed-in frame
+        return nil
+    }
     guard let parent else { return b }
     guard let p = windowBounds(parent) else { return nil }
     let r = b.intersection(p)

@@ -103,6 +103,7 @@ final class InputTarget {
             var known: [CGWindowID: CGRect] = [:]
             var parentSize = CGSize.zero
             var seenWindows: Set<CGWindowID>? // the app's windows on screen when sharing began, plus those reported
+            var reported = Set<CGWindowID>()   // windows reported to the client and still on screen
             var tick = 0
             while !done {
                 var now: [CGWindowID: CGRect] = [:]
@@ -138,9 +139,19 @@ final class InputTarget {
                     }
                     let ids = mine.compactMap { ($0["id"] as? NSNumber)?.uint32Value }
                     if let seen = seenWindows {
-                        for (e, id) in zip(mine, ids) where !seen.contains(id) { events.append(e.merging(["t": "window"]) { $1 }) }
+                        for (e, id) in zip(mine, ids) where !seen.contains(id) {
+                            events.append(e.merging(["t": "window"]) { $1 })
+                            reported.insert(id)
+                        }
                     }
                     seenWindows = (seenWindows ?? []).union(ids)
+                    // closed, or only hidden (many Settings windows just hide on Cmd+W, so their stream never
+                    // ends): close it on Linux too, and report it again if it comes back
+                    for id in reported.subtracting(ids) {
+                        events.append(["t": "window_closed", "id": id])
+                        reported.remove(id)
+                        seenWindows?.remove(id)
+                    }
                 }
                 for e in events {
                     guard let d = try? JSONSerialization.data(withJSONObject: e), conn.write(d + Data("\n".utf8)) else { return }

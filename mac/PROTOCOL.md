@@ -65,6 +65,7 @@ The agent also writes events back on the input connection, as JSON lines. They r
 When the app opens another normal window while this one is shared (Get Info, Settings, a dialog…), the agent reports it with the same fields as `list`:
 
     {"t":"window","id":9012,"pid":567,"app":"Finder","title":"Programming Info","w":265,"h":600,"scale":2,...}
+    {"t":"window_closed","id":9012}   closed or hidden (if it shows again, it's reported again)
 
 Clicking the screen-recording pill macOS draws over the window's traffic lights (the top-left 90×44 points) shows the app's menu bar as a pop-up menu, reported like any other popup. Choosing an item triggers the real menu item.
 
