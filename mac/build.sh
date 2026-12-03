@@ -3,7 +3,34 @@
 # Screen Recording / Accessibility grants across rebuilds (ad-hoc signing would drop them).
 set -euo pipefail
 cd "$(dirname "$0")"
-IDENTITY="${SIGN_IDENTITY:-8461D51D720985742BFB7C7B5B19FC6E7C7608B7}"
+# Signing: SIGN_IDENTITY, else an "Apple Development" certificate (asked once if you have several, then remembered
+# in .signing-identity), else ad-hoc ("-": works, but macOS asks for the permissions again after every rebuild)
+IDENTITY="${SIGN_IDENTITY:-}"
+if [ -z "$IDENTITY" ]; then
+  CERTS=$(security find-identity -v -p codesigning | grep '"Apple Development' || true)
+  SAVED=$(cat .signing-identity 2>/dev/null || true)
+  if [ -n "$SAVED" ] && grep -q "$SAVED" <<<"$CERTS"; then
+    IDENTITY=$SAVED
+  elif [ "$(grep -c . <<<"$CERTS" || true)" -gt 1 ] && [ -t 0 ]; then
+    echo "Which certificate should sign the app?"
+    i=1
+    while IFS= read -r line; do # name, plus the start of its fingerprint: names can repeat
+      name=$(cut -d'"' -f2 <<<"$line")
+      fp=$(awk '{print $2}' <<<"$line" | cut -c1-8)
+      echo "  $i) $name  [$fp]"
+      i=$((i + 1))
+    done <<<"$CERTS"
+    read -r -p "Number [1]: " n
+    IDENTITY=$(sed -n "${n:-1}p" <<<"$CERTS" | awk '{print $2}')
+    [ -n "$IDENTITY" ] || { echo "No certificate number ${n:-1}." >&2; exit 1; }
+    echo "$IDENTITY" > .signing-identity
+    echo "Remembered in mac/.signing-identity; delete it to choose again."
+  else
+    IDENTITY=$(head -n 1 <<<"$CERTS" | awk '{print $2}')
+  fi
+fi
+IDENTITY="${IDENTITY:--}"
+echo "signing with: $IDENTITY"
 swift build -c release
 .build/release/SharedWindowsAgent --selftest
 APP=build/SharedWindowsAgent.app
