@@ -115,9 +115,11 @@ func handle(_ c: Conn) {
         c.write(Data((failure.map { "error: \($0.localizedDescription)\n" } ?? "ok\n").utf8))
     case ("stream", let id?):
         let s = WindowStream(windowID: id, parentID: parent, conn: c)
+        if parent == nil { Activity.windowOpened() } // popups don't count as windows
         s.start()
         while c.readLine() != nil {} // block until the client hangs up (or the stream shuts us down)
         s.stop()
+        if parent == nil { Activity.windowClosed() }
     case ("input", let id?):
         let target = InputTarget(windowID: id)
         target.watchPopups(conn: c)

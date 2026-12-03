@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Show Mac windows as native Linux windows and control them. Talks to the Mac agent (see mac/PROTOCOL.md).
 
-    sharedwindows.py                    pick Mac windows from a list
+    sharedwindows.py                    pick Mac windows from a list (first run: also installs SharedWindows
+                                        in your app launcher, and walks you through connecting to your Mac)
     sharedwindows.py --app Messages     open the app's windows; launch it on the Mac first if it has none
     sharedwindows.py --install Messages add "Messages (Mac)" to the Linux app launcher (runs --app Messages)
     sharedwindows.py --list             print the Mac's windows
@@ -15,7 +16,12 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gdk, GLib, Gst, Gtk, Pango
 
-HOST = os.environ.get("SW_SSH_HOST", "mbp")
+CONFIG = os.path.expanduser("~/.config/sharedwindows/config.json")
+KEY = os.path.expanduser("~/.ssh/sharedwindows_ed25519")  # set up by the onboarding when the Mac needs a password
+APP_DIR = os.path.expanduser("~/.local/share/sharedwindows")
+INSTALLED = os.path.join(APP_DIR, "sharedwindows.py")  # the copy the app launcher runs (see install_self)
+APPS_DIR = os.path.expanduser("~/.local/share/applications")
+NOT_SET_UP = "Not connected to a Mac yet: run sharedwindows.py without arguments to set it up."
 PORT = 7878
 
 # Linux -> Mac modifiers. Ctrl acts as Cmd so Ctrl+C/V/N/W do what you expect, and Super stays free for niri.
@@ -82,6 +88,9 @@ def selftest():
     assert is_real_window({"w": 800, "h": 600, "onscreen": True})
     assert same_app("BambuStudio", "Bambu Studio") and not same_app("Mail", "Messages")
     assert clip_digest({"text/html": "x"}, []) != clip_digest({"text/plain;charset=utf-8": "x"}, [])
+    assert parse_avahi('=;eth0;IPv4;Billy\\226\\128\\153s;_sharedwindows._tcp;local;mbp.local;192.168.1.9;22;"user=billy"')[0][0] == "Billy’s"
+    assert parse_avahi('=;eth0;IPv4;Billy\\032MacBook;_sharedwindows._tcp;local;mbp.local;192.168.1.9;22;"user=billy"\n'
+                       '+;eth0;IPv4;Billy\\032MacBook;_sharedwindows._tcp;local\n') == [("Billy MacBook", "billy@mbp.local")]
     assert desktop_quote('a "b" $c') == '"a \\"b\\" \\$c"' and slug("Visual Studio Code") == "visual-studio-code"
     assert [w["id"] for w in app_windows("messages", [
         {"id": 1, "app": "Messages", "w": 800, "h": 600, "onscreen": True},
@@ -98,17 +107,201 @@ def connect(cmd):
     return s
 
 
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def ssh_base(cfg=None):
+    """(ssh options, host) for the Mac: the onboarding's choice and key, or $SW_SSH_HOST; None if not set up."""
+    if cfg is None:
+        cfg = load_config()
+        if os.environ.get("SW_SSH_HOST"):
+            cfg = {**cfg, "host": os.environ["SW_SSH_HOST"]}
+    if not cfg.get("host"):
+        return None
+    # accept-new: trust a Mac's key the first time (like answering "yes"), but refuse it if it ever changes
+    opts = ["ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes"]
+    if cfg.get("identity"):
+        opts += ["-i", cfg["identity"]]
+    return opts, cfg["host"]
+
+
 def ensure_tunnel():
-    """The agent only listens on the Mac's localhost; reach it through an SSH port forward."""
-    for attempt in range(50):
+    """The agent only listens on the Mac's localhost; reach it through an SSH port forward. False if it can't."""
+    try:
+        socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+        return True
+    except OSError:
+        pass
+    if not (base := ssh_base()):
+        return False
+    opts, host = base
+    subprocess.Popen(opts + ["-f", "-N", "-o", "ExitOnForwardFailure=yes", "-L", f"{PORT}:127.0.0.1:{PORT}", host],
+                     stdin=subprocess.DEVNULL)
+    for _ in range(50):
+        time.sleep(0.2)
         try:
             socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
-            return
+            return True
         except OSError:
-            if attempt == 0:
-                subprocess.Popen(["ssh", "-f", "-N", "-L", f"{PORT}:127.0.0.1:{PORT}", HOST])
-            time.sleep(0.2)
-    sys.exit(f"cannot reach the agent through ssh {HOST}; is SharedWindowsAgent running on the Mac?")
+            pass
+    return False
+
+
+def parse_avahi(out):
+    """[(name, "user@host")] from `avahi-browse -rtp _sharedwindows._tcp` output."""
+    macs = {}
+    for line in out.splitlines():
+        f = line.split(";")
+        if len(f) > 9 and f[0] == "=":
+            # avahi escapes each byte of the UTF-8 name as \DDD (a space is \032, ’ is \226\128\153)
+            name = re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1))), f[3]).encode("latin-1").decode("utf-8", "replace")
+            user = re.search(r'"user=([^"]*)"', f[9])
+            macs[name] = f"{user.group(1)}@{f[6]}" if user else f[6]
+    return sorted(macs.items())
+
+
+def discover_macs():
+    """Macs announcing the agent on the local network (it advertises _sharedwindows._tcp over Bonjour)."""
+    try:
+        return parse_avahi(subprocess.run(["avahi-browse", "-rtp", "_sharedwindows._tcp"],
+                                          capture_output=True, text=True, timeout=10).stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        return []  # no avahi: the address can still be typed
+
+
+def ssh_works(cfg):
+    opts, host = ssh_base(cfg)
+    r = subprocess.run(opts + [host, "true"], capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+def install_key(addr, password):
+    """Creates our own SSH key if needed and installs it on the Mac with the password, once. (ok, error)"""
+    if not os.path.exists(KEY):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "sharedwindows", "-f", KEY], check=True)
+    # ssh reads the password from SSH_ASKPASS; it reaches it through the environment, never a file or argument
+    askpass = os.path.expanduser("~/.cache/sharedwindows/askpass.sh")
+    os.makedirs(os.path.dirname(askpass), exist_ok=True)
+    with open(askpass, "w") as f:
+        f.write('#!/bin/sh\nprintf "%s\\n" "$SW_PASSWORD"\n')
+    os.chmod(askpass, 0o700)
+    env = {**os.environ, "SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force", "SW_PASSWORD": password,
+           "DISPLAY": os.environ.get("DISPLAY", ":0")}
+    r = subprocess.run(["ssh-copy-id", "-i", KEY + ".pub", "-o", "StrictHostKeyChecking=accept-new", addr],
+                       env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        detail = (r.stderr.strip().splitlines() or ["check the address and password"])[-1]
+        return False, f"Couldn't log in to the Mac: {detail}"
+    return True, ""
+
+
+def connect_mac(addr, password):
+    """Sets up the connection to a Mac. (ok, message, needs a password)"""
+    cfg = {"host": addr, **({"identity": KEY} if os.path.exists(KEY) else {})}
+    try:
+        if not ssh_works(cfg):
+            if not password:
+                return False, ("Enter your Mac password and press Connect. It's used once, to set up a key, "
+                               "and isn't stored."), True
+            ok, error = install_key(addr, password)
+            if not ok:
+                return False, error, True
+            cfg["identity"] = KEY
+            if not ssh_works(cfg):
+                return False, "The key was set up but the Mac still refuses it. Is Remote Login on?", True
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"Couldn't reach the Mac: {e}", False
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "w") as f:
+        json.dump(cfg, f)
+    subprocess.run(["pkill", "-f", f"^ssh .*-L {PORT}:127.0.0.1:{PORT}"], check=False)  # a tunnel to another Mac
+    if not ensure_tunnel():
+        return False, ("Connected to the Mac, but SharedWindows isn't answering there. "
+                       "Open SharedWindows on the Mac and press Connect again."), False
+    return True, "Connected.", False
+
+
+class Onboarding(Gtk.ApplicationWindow):
+    """Finds the Mac on the network (or takes its address), sets up SSH access and checks the agent answers."""
+
+    def __init__(self, app, on_done, problem=None):
+        super().__init__(application=app, title="Connect to your Mac", default_width=520, default_height=520)
+        self.on_done = on_done
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=20, margin_end=20,
+                      margin_top=20, margin_bottom=20)
+        intro = Gtk.Label(wrap=True, xalign=0)
+        intro.set_markup("SharedWindows shows your Mac's windows here, each as its own window.\n\n"
+                         "On the Mac, open <b>SharedWindows</b> and turn on <b>Remote Login</b>: its "
+                         "<b>Settings › Connection</b> tab shows how. Then pick your Mac:"
+                         + (f"\n\n<b>{GLib.markup_escape_text(problem)}</b>" if problem else ""))
+        box.append(intro)
+        head = Gtk.Box(spacing=8)
+        self.found = Gtk.Label(xalign=0, hexpand=True, css_classes=["dim-label"])
+        again = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Look again")
+        again.connect("clicked", lambda *_: self.find())
+        head.append(self.found)
+        head.append(again)
+        box.append(head)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, css_classes=["boxed-list"])
+        self.list.connect("row-selected", lambda lb, row: row and self.address.set_text(row.address))
+        box.append(Gtk.ScrolledWindow(child=self.list, vexpand=True, min_content_height=120))
+        self.address = Gtk.Entry(placeholder_text="or type its address: user@mac-name.local",
+                                 text=load_config().get("host", ""))
+        self.address.connect("activate", lambda *_: self.start())
+        box.append(self.address)
+        self.password = Gtk.PasswordEntry(show_peek_icon=True, visible=False,
+                                          placeholder_text="Mac password (used once, to set up a key)")
+        self.password.connect("activate", lambda *_: self.start())
+        box.append(self.password)
+        self.status = Gtk.Label(wrap=True, xalign=0)
+        box.append(self.status)
+        self.button = Gtk.Button(label="Connect", halign=Gtk.Align.END, css_classes=["suggested-action"])
+        self.button.connect("clicked", lambda *_: self.start())
+        box.append(self.button)
+        self.set_child(box)
+        self.find()
+
+    def find(self):
+        self.found.set_text("Looking for Macs on your network…")
+        threading.Thread(target=lambda: GLib.idle_add(self.show_macs, discover_macs()), daemon=True).start()
+
+    def show_macs(self, macs):
+        self.list.remove_all()
+        for name, addr in macs:
+            label = Gtk.Label(xalign=0, margin_start=10, margin_end=10, margin_top=6, margin_bottom=6)
+            label.set_markup(f"<b>{GLib.markup_escape_text(name)}</b>\n<small>{GLib.markup_escape_text(addr)}</small>")
+            row = Gtk.ListBoxRow(child=label)
+            row.address = addr
+            self.list.append(row)
+        self.found.set_text(f"Found {len(macs)} Mac{'' if len(macs) == 1 else 's'}:" if macs else
+                            "No Mac found on your network. Type its address below; the Mac's "
+                            "Settings › Connection tab shows it.")
+        if len(macs) == 1 and not self.address.get_text():
+            self.list.select_row(self.list.get_row_at_index(0))
+
+    def start(self):
+        addr = self.address.get_text().strip()
+        if not addr:
+            return self.status.set_text("Pick your Mac above or type its address.")
+        self.button.set_sensitive(False)
+        self.status.set_text(f"Connecting to {addr}…")
+        password = self.password.get_text()
+        threading.Thread(target=lambda: GLib.idle_add(self.finished, *connect_mac(addr, password)), daemon=True).start()
+
+    def finished(self, ok, message, needs_password):
+        self.button.set_sensitive(True)
+        self.status.set_text(message)
+        if needs_password:
+            self.password.set_visible(True)
+            self.password.grab_focus()
+        if ok:
+            self.close()
+            self.on_done()
 
 
 def list_windows():
@@ -196,7 +389,55 @@ def list_apps():
 
 def launch_app(name):
     """Opens an app the way its launcher entry does: one instance per app, launched on the Mac if needed."""
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--app", name])
+    subprocess.Popen([sys.executable, script_path(), "--app", name])
+
+
+def script_path():
+    """The installed copy once there is one, so launcher entries keep working wherever this file was run from."""
+    return INSTALLED if os.path.exists(INSTALLED) else os.path.abspath(__file__)
+
+
+def install_self():
+    """Installs (or updates) this script in APP_DIR, links it as ~/.local/bin/sharedwindows, and adds
+    "SharedWindows" to the app launcher; pinned apps' launcher entries are pointed at the installed copy."""
+    me = os.path.abspath(__file__)
+    os.makedirs(APP_DIR, exist_ok=True)
+    if me != INSTALLED:
+        with open(me, "rb") as f:
+            new = f.read()
+        old = open(INSTALLED, "rb").read() if os.path.exists(INSTALLED) else None
+        if new != old:  # running a newer (or different) copy updates the installed one
+            with open(INSTALLED + ".tmp", "wb") as f:
+                f.write(new)
+            os.chmod(INSTALLED + ".tmp", 0o755)
+            os.replace(INSTALLED + ".tmp", INSTALLED)
+    link = os.path.expanduser("~/.local/bin/sharedwindows")
+    if not os.path.lexists(link):
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(INSTALLED, link)
+    os.makedirs(APPS_DIR, exist_ok=True)
+    # the app icon ships next to the script in the repo (assets/icon.svg); the installed copy finds it installed
+    icon_src = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "assets", "icon.svg")
+    icon_dst = os.path.expanduser("~/.local/share/icons/hicolor/scalable/apps/sharedwindows.svg")
+    if os.path.exists(icon_src):
+        os.makedirs(os.path.dirname(icon_dst), exist_ok=True)
+        shutil.copyfile(icon_src, icon_dst)
+    entry = ("[Desktop Entry]\nType=Application\nName=SharedWindows\nComment=Your Mac's windows, here\n"
+             f"Exec={desktop_quote(sys.executable)} {desktop_quote(INSTALLED)}\n"
+             f"Icon={'sharedwindows' if os.path.exists(icon_dst) else 'computer'}\nTerminal=false\n"
+             "Categories=Network;RemoteAccess;\nStartupWMClass=sharedwindows.py\n")
+    path = os.path.join(APPS_DIR, "sharedwindows.desktop")
+    if not os.path.exists(path) or open(path).read() != entry:
+        with open(path, "w") as f:
+            f.write(entry)
+    for name in pinned_apps():  # entries made from another copy of the script
+        p = shortcut_path(name)
+        text = open(p).read()
+        exec_line = "Exec=" + " ".join(map(desktop_quote, [sys.executable, INSTALLED, "--app", name]))
+        fixed = re.sub(r"^Exec=.*$", lambda _: exec_line, text, flags=re.M)
+        if fixed != text:
+            with open(p, "w") as f:
+                f.write(fixed)
 
 
 def pinned_apps():
@@ -224,11 +465,12 @@ def shortcut_path(name):
 
 
 def install_shortcut(name):
-    ensure_tunnel()
+    if not ensure_tunnel():
+        sys.exit(NOT_SET_UP)
     icon = fetch_icon(name) or "computer"
     path = shortcut_path(name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    exec_line = " ".join(map(desktop_quote, [sys.executable, os.path.abspath(__file__), "--app", name]))
+    exec_line = " ".join(map(desktop_quote, [sys.executable, script_path(), "--app", name]))
     with open(path, "w") as f:
         f.write("[Desktop Entry]\nType=Application\n"
                 f"Name={name} (Mac)\nComment={name} from the Mac, via SharedWindows\n"
@@ -247,6 +489,9 @@ class Picker(Gtk.ApplicationWindow):
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
         refresh.connect("clicked", lambda *_: self.refresh())
         header.pack_start(refresh)
+        mac = Gtk.Button(icon_name="network-server-symbolic", tooltip_text="Connect to a different Mac")
+        mac.connect("clicked", lambda *_: Onboarding(app, self.refresh).present())
+        header.pack_end(mac)
         self.set_titlebar(header)
 
         self.search = Gtk.SearchEntry(placeholder_text="Filter windows, or type to find an app to launch",
@@ -755,12 +1000,18 @@ def main():
         return selftest()
     if len(args) == 2 and args[0] == "--install":
         return install_shortcut(args[1])
+    if not args or args[0] == "--app":  # the app, not a one-off command: keep it installed and up to date
+        try:
+            install_self()
+        except OSError as e:
+            print(f"couldn't install SharedWindows in {APP_DIR}: {e}", file=sys.stderr)
     app = Gtk.Application(application_id=app_id(args[1]) if len(args) == 2 and args[0] == "--app" else None)
     app.register(None)
     if app.get_is_remote():  # this app is already open here: bring its window forward instead of a second view
         return app.run([])  # forwards "activate" to the running instance and exits cleanly
-    ensure_tunnel()
     picked = None  # None = show the picker
+    if args and not args[0] == "--app" and not ensure_tunnel():
+        sys.exit(NOT_SET_UP)
     if args == ["--list"]:
         for w in list_windows():
             if is_real_window(w):
@@ -787,6 +1038,18 @@ def main():
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         if a.get_windows():  # launched again: show what's already open
             return a.get_windows()[0].present()
+        if not launch:  # the picker and the Connect window are SharedWindows' own: its icon
+            Gtk.Window.set_default_icon_name("sharedwindows")
+        if not ensure_tunnel():  # first run, or the Mac can't be reached: set up / fix the connection first
+            cfg = load_config()
+            a.hold()
+            Onboarding(a, lambda: (a.release(), start(a)), problem=cfg.get("host") and
+                       f"Couldn't reach {cfg['host']}. Is the Mac awake, with SharedWindows running?").present()
+            return
+        start(a)
+
+    def start(a):
+        nonlocal waiting
         if launch and not waiting:
             # wait for the app's window off the main loop, so a second launch meanwhile gets an answer over D-Bus
             waiting = True

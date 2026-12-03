@@ -48,12 +48,16 @@ final class StatusMenu: NSObject {
         item.menu = menu
     }
 
-    @objc private func openSettings() {
+    @objc private func openSettings() { showSettings() }
+
+    /// Tabs: 0 Connection, 1 General, 2 Blocked Apps.
+    func showSettings(tab: Int? = nil) {
         if settingsWindow == nil {
             // toolbar tabs, like the system's own Settings windows (a SwiftUI TabView draws a segmented bar)
             let tabs = NSTabViewController()
             tabs.tabStyle = .toolbar
-            for (title, icon, view) in [("General", "gearshape", AnyView(GeneralSettings())),
+            for (title, icon, view) in [("Connection", "network", AnyView(ConnectionSettings())),
+                                        ("General", "gearshape", AnyView(GeneralSettings())),
                                         ("Blocked Apps", "hand.raised", AnyView(BlockedAppsSettings()))] {
                 let host = NSHostingController(rootView: view)
                 host.sizingOptions = .preferredContentSize // the window takes each tab's size instead of keeping its own
@@ -67,6 +71,9 @@ final class StatusMenu: NSObject {
             w.isReleasedWhenClosed = false
             w.center()
             settingsWindow = w
+        }
+        if let tab, let tabs = settingsWindow?.contentViewController as? NSTabViewController {
+            tabs.selectedTabViewItemIndex = tab
         }
         NSApp.activate() // an accessory app's windows otherwise open behind the active app
         settingsWindow?.makeKeyAndOrderFront(nil)
