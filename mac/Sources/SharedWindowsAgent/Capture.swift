@@ -69,11 +69,16 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
                     // only the menu's own app: its big shadow margins then show the shared window beneath, which
                     // is exactly what the Linux side draws under the popup, instead of other apps' windows
                     if let app = content.applications.first(where: { $0.processID == windowPID(windowID) }) {
-                        // hide the app's other normal windows too, so the menu's margins show only the parent
-                        let others = content.windows.filter {
-                            $0.owningApplication?.processID == app.processID && $0.windowLayer == 0 && $0.windowID != parentID
+                        // plus the parent's app (our AppMenu belongs to us, not to it); hide both apps' other normal
+                        // windows, so the menu's margins show only the parent
+                        let apps = [app] + content.applications.filter {
+                            $0.processID != app.processID && $0.processID == parentID.flatMap(windowPID)
                         }
-                        filter = SCContentFilter(display: d, including: [app], exceptingWindows: others)
+                        let pids = Set(apps.map(\.processID))
+                        let others = content.windows.filter {
+                            pids.contains($0.owningApplication?.processID ?? 0) && $0.windowLayer == 0 && $0.windowID != parentID
+                        }
+                        filter = SCContentFilter(display: d, including: apps, exceptingWindows: others)
                     } else {
                         filter = SCContentFilter(display: d, excludingWindows: [])
                     }

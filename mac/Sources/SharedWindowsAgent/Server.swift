@@ -194,7 +194,8 @@ func windowBounds(_ id: CGWindowID) -> CGRect? {
 
 /// The visible menu inside a popup window, whose bounds carry wide transparent shadow margins; nil if not a menu.
 func menuFrame(_ popup: CGWindowID, _ b: CGRect) -> CGRect? {
-    guard let pid = windowPID(popup) else { return nil }
+    // not for our own pop-up (AppMenu): AX into ourselves would wait on the main thread, busy tracking that menu
+    guard let pid = windowPID(popup), pid != getpid() else { return nil }
     var hit: AXUIElement?
     guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(b.midX), Float(b.midY), &hit) == .success,
           var e = hit else { return nil }
@@ -247,6 +248,12 @@ func backingScale(_ b: CGRect) -> CGFloat {
 }
 
 func listWindowsJSON() -> String {
+    let data = (try? JSONSerialization.data(withJSONObject: windowEntries())) ?? Data("[]".utf8)
+    return String(decoding: data, as: UTF8.self)
+}
+
+/// Every normal (layer 0) window of unblocked apps, as `list` reports them.
+func windowEntries() -> [[String: Any]] {
     let infos = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     let wins: [[String: Any]] = infos.compactMap { w in
         guard (w[kCGWindowLayer as String] as? Int) == 0,
@@ -267,6 +274,5 @@ func listWindowsJSON() -> String {
             "scale": backingScale(b),
         ]
     }
-    let data = (try? JSONSerialization.data(withJSONObject: wins)) ?? Data("[]".utf8)
-    return String(decoding: data, as: UTF8.self)
+    return wins
 }

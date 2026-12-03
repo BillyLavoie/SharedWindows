@@ -62,4 +62,10 @@ The agent also writes events back on the input connection, as JSON lines. They r
 
 `x, y, w, h` cover only the part of the popup that lies over this window. Open `stream <popup id> <this window id>` to get video of exactly that part. Its background shows only this window, so it can be drawn on top of the window's video as is. Popups need no input connection. Clicks on the window at a popup's position land on the popup on the Mac, because it is on top there.
 
+When the app opens another normal window while this one is shared (Get Info, Settings, a dialog…), the agent reports it with the same fields as `list`:
+
+    {"t":"window","id":9012,"pid":567,"app":"Finder","title":"Programming Info","w":265,"h":600,"scale":2,...}
+
+Clicking the screen-recording pill macOS draws over the window's traffic lights (the top-left 90×44 points) shows the app's menu bar as a pop-up menu, reported like any other popup. Choosing an item triggers the real menu item.
+
 Input currently brings the window to the front and moves the Mac's real cursor.

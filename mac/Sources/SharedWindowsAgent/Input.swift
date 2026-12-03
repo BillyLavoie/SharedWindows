@@ -102,6 +102,8 @@ final class InputTarget {
         Thread.detachNewThread { [self] in
             var known: [CGWindowID: CGRect] = [:]
             var parentSize = CGSize.zero
+            var seenWindows: Set<CGWindowID>? // the app's windows on screen when sharing began, plus those reported
+            var tick = 0
             while !done {
                 var now: [CGWindowID: CGRect] = [:]
                 let parent = windowBounds(windowID) ?? .zero
@@ -109,7 +111,8 @@ final class InputTarget {
                 if parent.width > 0, let pid = windowPID(windowID) {
                     let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
                     for w in infos {
-                        guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                        // the app's own popups, plus our menu-bar pop-up (AppMenu) shown over this window
+                        guard [pid, getpid()].contains((w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0),
                               let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue, layer > 0,
                               let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                               let bd = w[kCGWindowBounds as String],
@@ -125,6 +128,20 @@ final class InputTarget {
                                    "pw": parentSize.width, "ph": parentSize.height]) // the window's size, to place it by
                 }
                 for id in known.keys where now[id] == nil { events.append(["t": "popup_closed", "id": id]) }
+                // new windows of the app (Get Info, Settings, dialogs...): the client opens them too, centred on this
+                // one; every ~0.3 s, since listing all windows costs more than the popup check
+                tick += 1
+                if tick % 10 == 1, let pid = windowPID(windowID) {
+                    let mine = windowEntries().filter {
+                        ($0["pid"] as? NSNumber)?.int32Value == pid && $0["onscreen"] as? Bool == true
+                            && ($0["w"] as? CGFloat ?? 0) >= 100 && ($0["h"] as? CGFloat ?? 0) >= 60
+                    }
+                    let ids = mine.compactMap { ($0["id"] as? NSNumber)?.uint32Value }
+                    if let seen = seenWindows {
+                        for (e, id) in zip(mine, ids) where !seen.contains(id) { events.append(e.merging(["t": "window"]) { $1 }) }
+                    }
+                    seenWindows = (seenWindows ?? []).union(ids)
+                }
                 for e in events {
                     guard let d = try? JSONSerialization.data(withJSONObject: e), conn.write(d + Data("\n".utf8)) else { return }
                 }
@@ -153,6 +170,14 @@ final class InputTarget {
                 e?.location = p
                 e?.flags = flags
                 e?.post(tap: .cghidEventTap)
+                return
+            }
+            // the pill macOS draws over a shared window's traffic lights: show the app's menus there instead
+            // of clicking close/minimize/zoom underneath
+            if isTopLevel, p.x - b.minX < 90, p.y - b.minY < 44 {
+                if t == "down", let pid = windowPID(windowID) {
+                    AppMenu.show(pid: pid, at: CGPoint(x: b.minX + 10, y: b.minY + 44))
+                }
                 return
             }
             let btn = min(Int(num("b")), 2)
@@ -259,7 +284,7 @@ final class InputTarget {
 
     /// Keys go to the active app, whatever it is: only post them when that is this window's app.
     private func keyboardReady() -> Bool {
-        if isActiveApp() { return true }
+        if isActiveApp() || AppMenu.isOpen { return true } // keys navigate our menu-bar pop-up while it's open
         focus()
         if isActiveApp() { return true }
         log("input \(windowID): dropped a key, its app could not be brought to the front")
@@ -267,7 +292,8 @@ final class InputTarget {
     }
 
     private func focus() {
-        guard isTopLevel, !isFrontmost(), let pid = windowPID(windowID) else { return }
+        // never while our menu-bar pop-up is open: activating the app would close it
+        guard isTopLevel, !AppMenu.isOpen, !isFrontmost(), let pid = windowPID(windowID) else { return }
         // Defi parks windows of other workspaces off-screen; its focus brings the window back where clicks can land
         if defiAvailable, defi("focus-window-id", "\(windowID)") != nil { waitUntilStill() }
         // AX frontmost works from a background agent; NSRunningApplication.activate is subject to cooperative activation

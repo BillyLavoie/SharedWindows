@@ -518,12 +518,16 @@ class Popup:
 
 
 last_clipboard = None  # Linux clipboard text last put on the Mac (shared by all windows)
+open_windows = {}  # Mac window id -> RemoteWindow, so a window reported twice opens once
 
 
 class RemoteWindow(Gtk.ApplicationWindow):
-    def __init__(self, app, info):
+    def __init__(self, app, info, parent=None):
         super().__init__(application=app, title=f"{info['app']} — {info['title']}".rstrip(" —"))
         self.info = info
+        open_windows[info["id"]] = self
+        if parent:  # a window the app opened while shared: a dialog of this one, which niri floats and centres
+            self.set_transient_for(parent)
         self.set_default_size(int(info["w"]), int(info["h"]))
         self.held_mods = set()
         self.sent_size = self.seen_size = None
@@ -555,6 +559,8 @@ class RemoteWindow(Gtk.ApplicationWindow):
                 self.popups[ev["id"]] = Popup(self, ev)
         elif ev.get("t") == "popup_closed" and (p := self.popups.pop(ev["id"], None)):
             p.close()
+        elif ev.get("t") == "window" and ev["id"] not in open_windows and is_real_window(ev):
+            RemoteWindow(self.get_application(), ev, parent=self).present()
         return GLib.SOURCE_REMOVE
 
     def key(self, keyval, down):
@@ -617,6 +623,7 @@ class RemoteWindow(Gtk.ApplicationWindow):
         return GLib.SOURCE_CONTINUE
 
     def on_close(self, *_):
+        open_windows.pop(self.info["id"], None)
         self.release_mods()
         for p in self.popups.values():
             p.close()
