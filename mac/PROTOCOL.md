@@ -60,6 +60,10 @@ The agent also writes events back on the input connection, as JSON lines. They r
     {"t":"popup","id":5678,"x":300,"y":120,"w":371,"h":595,"pw":1000,"ph":800}   appeared or moved (points, relative to this window; pw/ph = this window's size)
     {"t":"popup_closed","id":5678}
 
+When text is copied on the Mac while a window is shared, the agent sends it so the client can put it on its own clipboard. Text that came from the client, and items password managers mark as concealed or transient, are never sent:
+
+    {"t":"clipboard","s":"https://..."}
+
 `x, y, w, h` cover only the part of the popup that lies over this window. Open `stream <popup id> <this window id>` to get video of exactly that part. Its background shows only this window, so it can be drawn on top of the window's video as is. Popups need no input connection. Clicks on the window at a popup's position land on the popup on the Mac, because it is on top there.
 
 When the app opens another normal window while this one is shared (Get Info, Settings, a dialog…), the agent reports it with the same fields as `list`:

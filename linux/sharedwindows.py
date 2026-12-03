@@ -521,6 +521,18 @@ last_clipboard = None  # Linux clipboard text last put on the Mac (shared by all
 open_windows = {}  # Mac window id -> RemoteWindow, so a window reported twice opens once
 
 
+def copy_from_mac(text):
+    """Puts text copied on the Mac on the Linux clipboard (every shared window reports it: set it once).
+    wl-copy keeps serving it after our windows close, unlike a GTK-owned clipboard."""
+    global last_clipboard
+    if text != last_clipboard:
+        last_clipboard = text  # the Mac already has it: the next Ctrl+V needn't send it back
+        try:
+            subprocess.run(["wl-copy"], input=text, text=True, timeout=2)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"couldn't set the Linux clipboard: {e}", file=sys.stderr)
+
+
 class RemoteWindow(Gtk.ApplicationWindow):
     def __init__(self, app, info, parent=None):
         super().__init__(application=app, title=f"{info['app']} — {info['title']}".rstrip(" —"))
@@ -575,6 +587,8 @@ class RemoteWindow(Gtk.ApplicationWindow):
             RemoteWindow(self.get_application(), ev, parent=self).present()
         elif ev.get("t") == "window_closed" and (w := open_windows.get(ev["id"])):
             w.close()
+        elif ev.get("t") == "clipboard":
+            copy_from_mac(ev["s"])
         return GLib.SOURCE_REMOVE
 
     def key(self, keyval, down):

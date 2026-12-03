@@ -75,6 +75,24 @@ func visibleFrame(containing b: CGRect) -> CGRect? {
     }
 }
 
+/// pasteboard changeCount right after a paste from Linux was put on the Mac clipboard
+private var fromLinuxCount = -1
+
+/// Text newly copied on the Mac, to send to Linux; nil if nothing changed, it came from Linux, or it isn't
+/// plain text. Never items password managers mark as concealed or transient (nspasteboard.org convention).
+func macClipboardChange(since count: inout Int) -> String? {
+    DispatchQueue.main.sync {
+        let pb = NSPasteboard.general
+        guard pb.changeCount != count else { return nil }
+        count = pb.changeCount
+        let types = Set((pb.types ?? []).map(\.rawValue))
+        guard count != fromLinuxCount,
+              types.isDisjoint(with: ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"])
+        else { return nil }
+        return pb.string(forType: .string)
+    }
+}
+
 /// Replays client input onto one window.
 /// shortcut: raises the window and posts global events at its screen position, so it moves the Mac's real
 /// cursor and fights anyone using the Mac; upgrade to per-pid posting / a virtual display in phase 2.
@@ -104,6 +122,7 @@ final class InputTarget {
             var parentSize = CGSize.zero
             var seenWindows: Set<CGWindowID>? // the app's windows on screen when sharing began, plus those reported
             var reported = Set<CGWindowID>()   // windows reported to the client and still on screen
+            var clipboardCount = DispatchQueue.main.sync { NSPasteboard.general.changeCount } // only copies from now on
             var tick = 0
             while !done {
                 var now: [CGWindowID: CGRect] = [:]
@@ -129,6 +148,7 @@ final class InputTarget {
                                    "pw": parentSize.width, "ph": parentSize.height]) // the window's size, to place it by
                 }
                 for id in known.keys where now[id] == nil { events.append(["t": "popup_closed", "id": id]) }
+                if let text = macClipboardChange(since: &clipboardCount) { events.append(["t": "clipboard", "s": text]) }
                 // new windows of the app (Get Info, Settings, dialogs...): the client opens them too, centred on this
                 // one; every ~0.3 s, since listing all windows costs more than the popup check
                 tick += 1
@@ -229,6 +249,7 @@ final class InputTarget {
             DispatchQueue.main.sync {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
+                fromLinuxCount = NSPasteboard.general.changeCount // don't send it straight back
             }
         case "resize":
             // ask Defi's live state: a window can be left floating (e.g. the agent restarted mid-share)
