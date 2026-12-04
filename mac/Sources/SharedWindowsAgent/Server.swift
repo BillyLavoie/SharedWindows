@@ -256,7 +256,10 @@ private let menusLock = NSLock()
 private var knownMenus = Set<CGWindowID>() // popups once trimmed to a menu frame
 
 func popupRect(_ popup: CGWindowID, over parent: CGWindowID?) -> CGRect? {
-    guard var b = windowBounds(popup) else { return nil }
+    guard var b = windowBounds(popup) else {
+        menusLock.withLock { _ = knownMenus.remove(popup) } // gone: window ids aren't reused soon, forget it
+        return nil
+    }
     if let m = menuFrame(popup, b) {
         b = b.intersection(m)
         menusLock.withLock { _ = knownMenus.insert(popup) }
@@ -298,12 +301,20 @@ func listWindowsJSON() -> String {
 func windowEntries(pid: pid_t? = nil) -> [[String: Any]] {
     let options: CGWindowListOption = pid == nil ? [.optionAll, .excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements]
     let infos = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+    let blocked = Set(Prefs.blocked)
+    var apps: [pid_t: NSRunningApplication?] = [:] // one lookup per process, not per window
+    func app(_ pid: pid_t) -> NSRunningApplication? {
+        if let a = apps[pid] { return a }
+        let a = NSRunningApplication(processIdentifier: pid)
+        apps[pid] = a
+        return a
+    }
     let wins: [[String: Any]] = infos.compactMap { w in
         let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
-        guard pid == nil || owner == pid, (w[kCGWindowLayer as String] as? Int) == 0, !isBlocked(pid: owner),
+        guard pid == nil || owner == pid, (w[kCGWindowLayer as String] as? Int) == 0,
               let bd = w[kCGWindowBounds as String],
               let b = CGRect(dictionaryRepresentation: bd as! CFDictionary),
-              b.width > 1, b.height > 1 else { return nil }
+              b.width > 1, b.height > 1, !blocked.contains(app(owner)?.bundleIdentifier ?? "") else { return nil }
         return [
             "id": w[kCGWindowNumber as String] ?? 0,
             "pid": w[kCGWindowOwnerPID as String] ?? 0,
@@ -312,8 +323,7 @@ func windowEntries(pid: pid_t? = nil) -> [[String: Any]] {
             "x": b.minX, "y": b.minY, "w": b.width, "h": b.height,
             "onscreen": w[kCGWindowIsOnscreen as String] as? Bool ?? false,
             // false for helper processes (AutoFill, save panels, ...) that have windows but no Dock icon
-            "regular": (w[kCGWindowOwnerPID as String] as? NSNumber).flatMap {
-                NSRunningApplication(processIdentifier: $0.int32Value)?.activationPolicy == .regular } ?? false,
+            "regular": app(owner)?.activationPolicy == .regular,
             "scale": backingScale(b),
         ]
     }

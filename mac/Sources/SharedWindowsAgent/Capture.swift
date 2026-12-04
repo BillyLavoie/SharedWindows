@@ -55,6 +55,9 @@ func selfTest() {
             precondition(!realChange(frame(7), frame(8)) && realChange(frame(7), frame(40)), "realChange")
         }
     }
+    let chunks = textChunks("abcdefghijklmnopqrs😀é tail")
+    precondition(chunks.count == 2 && chunks[0].count == 19 && String(utf16CodeUnits: chunks[1], count: chunks[1].count) == "😀é tail"
+                 && textChunks("").isEmpty, "textChunks")
     print("selftest ok")
 }
 
@@ -143,27 +146,38 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
                 config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(Prefs.maxFPS))
                 config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2 // matches what the encoder declares
+                // sRGB (= BT.709 primaries, as declared), not the display's wider P3: P3 values shown as BT.709
+                // on Linux look washed out
+                config.colorSpaceName = CGColorSpace.sRGB
                 config.showsCursor = false // the Linux side draws its own cursor
                 config.queueDepth = 5
                 self.filter = filter
                 let s = SCStream(filter: filter, configuration: config, delegate: self)
                 try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
                 try await s.startCapture()
-                stream = s
-                // poll the size on a timer, not per frame: a resized window that then sits still sends no frames,
-                // and the stream would keep the old (wrong) dimensions
-                let t = DispatchSource.makeTimerSource(queue: queue)
-                t.schedule(deadline: .now() + 0.2, repeating: 0.2)
-                t.setEventHandler { [weak self] in self?.followWindowSize() }
-                t.resume()
-                sizeTimer = t
+                // on the capture queue, like stop()'s teardown, so a stop() meanwhile can't miss this stream
+                queue.sync {
+                    if stopped { s.stopCapture { _ in }; return }
+                    stream = s
+                    startSizeTimer()
+                }
                 Self.lock.withLock { Self.live[parentID ?? windowID, default: []].append(self) }
                 log("stream \(windowID): started \(config.width)x\(config.height) (\(name))")
-                if stopped { stop() }
+                if stopped { stop() } // stopped while starting: take it back out of `live`
             } catch {
                 log("stream \(windowID): start failed: \(error)"); conn.shutdown()
             }
         }
+    }
+
+    /// Polls the size on a timer, not per frame: a resized window that then sits still sends no frames, and the
+    /// stream would keep the old (wrong) dimensions.
+    private func startSizeTimer() {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.2, repeating: 0.2)
+        t.setEventHandler { [weak self] in self?.followWindowSize() }
+        t.resume()
+        sizeTimer = t
     }
 
     /// Back to full frame rate. Input from Linux calls this, so typing and clicking never wait for a slow frame.
@@ -188,11 +202,12 @@ final class WindowStream: NSObject, SCStreamOutput, SCStreamDelegate {
         Self.lock.withLock { Self.live[parentID ?? windowID]?.removeAll { $0 === self } }
         stopped = true
         if floated { floated = false; defiEndSharing(windowID) }
-        sizeTimer?.cancel()
-        sizeTimer = nil
-        stream?.stopCapture { _ in }
-        stream = nil
+        // on the queue followWindowSize runs on: a resize restart can't slip in after this and keep capturing
         queue.async { [self] in
+            sizeTimer?.cancel()
+            sizeTimer = nil
+            stream?.stopCapture { _ in }
+            stream = nil
             if let s = session { VTCompressionSessionInvalidate(s); session = nil }
         }
         log("stream \(windowID): stopped")

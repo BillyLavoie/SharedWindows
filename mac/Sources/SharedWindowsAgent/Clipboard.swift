@@ -9,17 +9,20 @@ enum Clipboard {
     ]
     static let maxFileBytes = 64 << 20 // per copy: files beyond it are left out
     private static var fromLinuxCount = -1 // pasteboard changeCount right after Linux content was put on it
-    // main thread only: the input connections of shared windows, and one timer for all of them (macOS has no
-    // clipboard notification); one connection gets each copy, the Linux clipboard is shared by all its windows
+    // everything here runs on this queue, not the main thread: reading a copy (up to 64 MB of files, TIFF to PNG)
+    // would stall the menu-bar pop-up and window resizes
+    private static let queue = DispatchQueue(label: "clipboard")
+    // the input connections of shared windows, and one timer for all of them (macOS has no clipboard
+    // notification); one connection gets each copy, the Linux clipboard is shared by all its windows
     private static var subscribers: [ObjectIdentifier: Conn] = [:]
     private static var timer: DispatchSourceTimer?
     private static var seenCount = 0
 
     static func subscribe(_ c: Conn) {
-        DispatchQueue.main.async {
+        queue.async {
             if subscribers.isEmpty { // only copies from now on
                 seenCount = NSPasteboard.general.changeCount
-                let t = DispatchSource.makeTimerSource(queue: .main)
+                let t = DispatchSource.makeTimerSource(queue: queue)
                 t.schedule(deadline: .now() + 0.25, repeating: 0.25)
                 t.setEventHandler(handler: check)
                 t.resume()
@@ -30,7 +33,7 @@ enum Clipboard {
     }
 
     static func unsubscribe(_ c: Conn) {
-        DispatchQueue.main.async {
+        queue.async {
             subscribers[ObjectIdentifier(c)] = nil
             if subscribers.isEmpty { timer?.cancel(); timer = nil }
         }
@@ -38,7 +41,7 @@ enum Clipboard {
 
     private static func check() {
         guard let c = subscribers.values.first, let event = read(since: &seenCount) else { return }
-        DispatchQueue.global().async { // encoding and sending up to 64 MB must not hold up the main thread
+        DispatchQueue.global().async { // sending up to 64 MB to a slow network must not hold up the next check
             if let d = try? JSONSerialization.data(withJSONObject: event) { c.write(d + Data("\n".utf8)) }
         }
     }
@@ -94,7 +97,7 @@ enum Clipboard {
                 if (try? d.write(to: url)) != nil { urls.append(url) }
             }
         }
-        DispatchQueue.main.sync {
+        queue.sync {
             let pb = NSPasteboard.general
             pb.clearContents()
             if !urls.isEmpty {

@@ -11,13 +11,15 @@
 import base64, hashlib, json, os, re, shutil, socket, subprocess, sys, threading, time
 
 import gi
-# GTK's Vulkan renderer (4.24) shows the decoder's two-plane NV12 DMABufs with broken colour (green/yellow);
-# its GL renderer shows them right at the same speed. Set before GTK starts; a user's own choice wins.
-os.environ.setdefault("GSK_RENDERER", "ngl")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gdk, GLib, Gst, Gtk, Pango
+
+# GTK's Vulkan renderer (4.24) shows the decoder's two-plane NV12 DMABufs with broken colour (green/yellow);
+# its GL renderer shows them right at the same speed. Read when the first window opens; a user's own choice wins.
+# GTK 4.18 renamed that renderer from "ngl" to "gl" (and warns about the old name).
+os.environ.setdefault("GSK_RENDERER", "gl" if (Gtk.get_major_version(), Gtk.get_minor_version()) >= (4, 18) else "ngl")
 
 CONFIG = os.path.expanduser("~/.config/sharedwindows/config.json")
 KEY = os.path.expanduser("~/.ssh/sharedwindows_ed25519")  # set up by the onboarding when the Mac needs a password
@@ -499,9 +501,10 @@ def shortcut_path(name):
 
 
 def install_shortcut(name):
-    if not ensure_tunnel():
-        sys.exit(NOT_SET_UP)
-    icon = fetch_icon(name) or "computer"
+    try:
+        icon = fetch_icon(name) or "computer"
+    except OSError:
+        icon = "computer"  # the Mac isn't answering: a generic icon, the entry still works
     path = shortcut_path(name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     exec_line = " ".join(map(desktop_quote, [sys.executable, script_path(), "--app", name]))
@@ -511,6 +514,18 @@ def install_shortcut(name):
                 f"Exec={exec_line}\nIcon={icon}\nTerminal=false\n"
                 f"StartupWMClass={app_id(name)}\nX-SharedWindows-App={name}\n")
     print(f"installed {path}")
+
+
+def in_background(work, then):
+    """Runs work() off the main thread, then then(result) back on it."""
+    def run():
+        try:
+            result = work()
+        except OSError as e:  # e.g. the launcher folder isn't writable: say so, and still run then()
+            print(f"SharedWindows: {e}", file=sys.stderr)
+            result = None
+        GLib.idle_add(lambda: then(result) and False)
+    threading.Thread(target=run, daemon=True).start()
 
 
 class Picker(Gtk.ApplicationWindow):
@@ -532,7 +547,7 @@ class Picker(Gtk.ApplicationWindow):
                                       margin_start=8, margin_end=8, margin_top=8, margin_bottom=8)
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, activate_on_single_click=True)
         self.list.set_filter_func(self.matches)
-        self.list.connect("row-activated", lambda lb, row: RemoteWindow(app, row.win).present() if row.win
+        self.list.connect("row-activated", lambda lb, row: open_remote(app, row.win) if row.win
                           else launch_app(row.app))
         self.search.connect("search-changed", lambda *_: self.list.invalidate_filter())
         self.search.connect("activate", lambda *_: self.open_first())
@@ -548,13 +563,20 @@ class Picker(Gtk.ApplicationWindow):
         self.refresh()
 
     def refresh(self):
-        self.list.remove_all()
-        self.icon_widgets.clear()
+        in_background(self.fetch, self.fill)  # a sleeping Mac takes seconds to time out: never freeze the window
+
+    @staticmethod
+    def fetch():
         try:
             wins = sorted((w for w in list_windows() if is_real_window(w)), key=lambda w: (w["app"].lower(), w["title"]))
-            apps = list_apps()
+            return wins, list_apps()
         except (OSError, ValueError):
-            wins, apps = [], []  # the Mac isn't answering: an empty list, Refresh tries again
+            return [], []  # the Mac isn't answering: an empty list, Refresh tries again
+
+    def fill(self, found):
+        wins, apps = found
+        self.list.remove_all()
+        self.icon_widgets.clear()
         with_windows = {w["app"] for w in wins}
         for w in wins:
             self.add_row(w["app"], w, f"<b>{GLib.markup_escape_text(w['app'])}</b>  {GLib.markup_escape_text(w['title'])}"
@@ -614,15 +636,22 @@ class Picker(Gtk.ApplicationWindow):
         button = Gtk.Button(icon_name="starred-symbolic" if pinned else "non-starred-symbolic", valign=Gtk.Align.CENTER,
                             css_classes=["flat"], tooltip_text=f"Unpin {app}" if pinned else
                             f"Pin {app}: add it to the bottom bar and the app launcher")
-        button.connect("clicked", lambda *_: (uninstall_shortcut(app) if pinned else install_shortcut(app),
-                                              self.refresh()))
+        button.connect("clicked", lambda *_: in_background(
+            lambda: uninstall_shortcut(app) if pinned else install_shortcut(app), lambda _: self.refresh()))
         return button
 
     def quit_app(self, app):
-        reply = connect(f"quit {app}", timeout=10).recv(4096).decode().strip()
-        if reply != "ok":
-            Gtk.AlertDialog(message=reply).show(self)
-        GLib.timeout_add(1500, lambda: self.refresh() and False)  # give it a moment to close its windows
+        def ask():
+            try:
+                return connect(f"quit {app}", timeout=10).recv(4096).decode().strip()
+            except OSError as e:
+                return f"Couldn't reach the Mac: {e}"
+
+        def done(reply):
+            if reply != "ok":
+                Gtk.AlertDialog(message=reply).show(self)
+            GLib.timeout_add(1500, lambda: self.refresh() and False)  # give it a moment to close its windows
+        in_background(ask, done)
 
     def matches(self, row):
         q = self.search.get_text().lower()
@@ -654,7 +683,11 @@ class Remote:
         self.picture.set_cursor(Gdk.Cursor.new_from_name("default"))
         # popups (parent_id set) are video only: their clicks go through the parent window's input
         self.input = connect(f"input {wid}") if parent_id is None else None
-        self.stream = connect(f"stream {wid} {parent_id}" if parent_id else f"stream {wid}")
+        try:
+            self.stream = connect(f"stream {wid} {parent_id}" if parent_id else f"stream {wid}")
+        except OSError:
+            self.input and self.input.close()
+            raise
         threading.Thread(target=self.pump_video, args=(on_end,), daemon=True).start()
         if on_event:
             threading.Thread(target=self.pump_events, args=(on_event,), daemon=True).start()
@@ -675,7 +708,7 @@ class Remote:
         if not self.closed:
             parse = "h264parse" if codec == "h264" else "h265parse"
             self.pipeline = Gst.parse_launch(
-                "appsrc name=src is-live=true do-timestamp=true format=time "
+                "appsrc name=src is-live=true do-timestamp=true format=time block=true max-bytes=2000000 "
                 f"caps=video/x-{codec},stream-format=byte-stream,alignment=none "
                 f"! {parse} ! {decode_chain(codec)} ! gtk4paintablesink name=sink sync=false")
             self.src = self.pipeline.get_by_name("src")
@@ -706,6 +739,8 @@ class Remote:
                 if not self.pipeline:
                     break  # closed meanwhile
                 data = head
+            # blocks while the decoder is behind (block=true): the socket then fills and the Mac skips frames,
+            # instead of this queue growing (and the picture lagging) without end
             self.src.emit("push-buffer", Gst.Buffer.new_wrapped(data))
         if not self.closed:
             GLib.idle_add(on_end)  # the Mac window closed (or the agent went away)
@@ -895,11 +930,23 @@ def clipboard_for_mac():
     return items, files
 
 
+def open_remote(app, info, parent=None):
+    """Shows a Mac window here, or says why not (the Mac is asleep, or the window just closed)."""
+    try:
+        RemoteWindow(app, info, parent).present()
+    except OSError as e:
+        notify(info["app"], f"Couldn't open the window: {e}")
+
+
+def notify(title, text):
+    print(f"{title}: {text}", file=sys.stderr)
+    subprocess.run(["notify-send", "-a", "SharedWindows", title, text], check=False)
+
+
 class RemoteWindow(Gtk.ApplicationWindow):
     def __init__(self, app, info, parent=None):
         super().__init__(application=app, title=f"{info['app']} — {info['title']}".rstrip(" —"))
         self.info = info
-        open_windows[info["id"]] = self
         if parent:  # a window the app opened while shared: a dialog of this one, which niri floats and centres
             self.set_transient_for(parent)
         self.set_default_size(int(info["w"]), int(info["h"]))
@@ -907,7 +954,12 @@ class RemoteWindow(Gtk.ApplicationWindow):
         self.sent_size = self.seen_size = None
         self.popups = {}
 
-        self.remote = Remote(info["id"], info.get("scale", 2), (info["w"], info["h"]), self.close, self.on_event)
+        try:
+            self.remote = Remote(info["id"], info.get("scale", 2), (info["w"], info["h"]), self.close, self.on_event)
+        except OSError:
+            self.destroy()  # never shown: it mustn't keep the app running
+            raise
+        open_windows[info["id"]] = self
         self.picture = self.remote.picture
         self.picture.set_focusable(True)
         self.overlay = Gtk.Overlay(child=self.picture)  # popups (menus) are drawn on top of the window here
@@ -926,9 +978,15 @@ class RemoteWindow(Gtk.ApplicationWindow):
                 p.get_intrinsic_width() / p.get_intrinsic_height()))
 
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)  # before GTK's Tab/focus keys
-        keys.connect("key-pressed", lambda c, kv, code, st: self.key(kv, True))
-        keys.connect("key-released", lambda c, kv, code, st: self.key(kv, False))
+        keys.connect("key-pressed", lambda c, kv, code, st: self.key(c, kv, True))
+        keys.connect("key-released", lambda c, kv, code, st: self.key(c, kv, False))
         self.add_controller(keys)
+        # typed text goes through the input method, so dead keys, compose and IMEs work (see key())
+        # shortcut: an IME's preedit (text being composed) isn't shown; only the committed text reaches the Mac
+        self.im = Gtk.IMMulticontext()
+        self.im.set_client_widget(self)
+        self.im.connect("commit", lambda im, text: self.send(
+            t="text", s=text, code=CHARS.get(text.lower(), 0) if len(text) == 1 else 0))
 
         self.connect("notify::is-active", self.on_active)
         self.connect("close-request", self.on_close)
@@ -946,14 +1004,14 @@ class RemoteWindow(Gtk.ApplicationWindow):
         elif ev.get("t") == "popup_closed" and (p := self.popups.pop(ev["id"], None)):
             p.close()
         elif ev.get("t") == "window" and ev["id"] not in open_windows and is_real_window(ev):
-            RemoteWindow(self.get_application(), ev, parent=self).present()
+            open_remote(self.get_application(), ev, parent=self)
         elif ev.get("t") == "window_closed" and (w := open_windows.get(ev["id"])):
             w.close()
         elif ev.get("t") == "clipboard":
             clipboard_from_mac(ev)
         return GLib.SOURCE_REMOVE
 
-    def key(self, keyval, down):
+    def key(self, controller, keyval, down):
         name = Gdk.keyval_name(keyval) or ""
         ch = chr(Gdk.keyval_to_unicode(keyval)) if Gdk.keyval_to_unicode(keyval) else ""
         if name in MODIFIERS:
@@ -963,6 +1021,12 @@ class RemoteWindow(Gtk.ApplicationWindow):
         if down and name in ("v", "V") and self.held_mods & {"Control_L", "Control_R"}:
             self.share_clipboard()  # before the Cmd+V itself, on the same ordered connection
         shortcut = self.held_mods - {"Shift_L", "Shift_R"}
+        # text keys go to the input method (its commit sends the text); shortcuts and keys like Return, Tab and the
+        # arrows go to the Mac as keys, unless an IME is mid-composition and needs them
+        composing = bool(self.im.get_preedit_string()[0])
+        if not shortcut and (composing or name not in SPECIAL or ch.isprintable()) \
+                and self.im.filter_keypress(controller.get_current_event()):
+            return True
         if ch and ch.isprintable() and not shortcut:
             if down:
                 # the text keeps typing layout-independent (accents and all); the key code is for apps that
@@ -1000,7 +1064,9 @@ class RemoteWindow(Gtk.ApplicationWindow):
         if self.is_active():
             self.send(t="focus")
             self.picture.grab_focus()
+            self.im.focus_in()
         else:
+            self.im.focus_out()
             self.release_mods()
 
     # --- size: make the Mac window match this one, so the video is pixel-exact ---
@@ -1046,6 +1112,8 @@ def main():
     if args == ["--selftest"]:
         return selftest()
     if len(args) == 2 and args[0] == "--install":
+        if not ensure_tunnel():
+            sys.exit(NOT_SET_UP)
         return install_shortcut(args[1])
     if not args or args[0] == "--app":  # the app, not a one-off command: keep it installed and up to date
         try:
@@ -1108,7 +1176,7 @@ def main():
         if picked is None:
             Picker(a).present()
         for w in picked or []:
-            RemoteWindow(a, w).present()
+            open_remote(a, w)
     def wait_for_app(a):
         try:
             wins, error = find_or_launch(launch), None
@@ -1118,10 +1186,9 @@ def main():
 
     def opened(a, wins, error):
         if error:
-            print(error, file=sys.stderr)
-            subprocess.run(["notify-send", "-a", "SharedWindows", f"{launch} (Mac)", error], check=False)
+            notify(f"{launch} (Mac)", error)
         for w in wins:
-            RemoteWindow(a, w).present()
+            open_remote(a, w)
         a.release()  # with no window opened, this ends the app
 
     app.connect("activate", activate)

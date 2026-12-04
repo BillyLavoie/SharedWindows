@@ -101,6 +101,17 @@ func isStandaloneWindow(_ id: CGWindowID) -> Bool {
     return ok
 }
 
+/// Text as key events carry it: up to 20 UTF-16 units each, never splitting a character (emoji, accents).
+func textChunks(_ s: String) -> [[UInt16]] {
+    var chunks: [[UInt16]] = []
+    for ch in s {
+        let u = Array(String(ch).utf16)
+        if chunks.isEmpty || chunks[chunks.count - 1].count + u.count > 20 { chunks.append([]) }
+        chunks[chunks.count - 1] += u
+    }
+    return chunks
+}
+
 /// Replays client input onto one window.
 /// shortcut: raises the window and posts global events at its screen position, so it moves the Mac's real
 /// cursor and fights anyone using the Mac; upgrade to per-pid posting / a virtual display in phase 2.
@@ -118,6 +129,7 @@ final class InputTarget {
     var done = false
     private var blockedCheckedAt = Date.distantPast
     private var blocked = false
+    private var recentBounds: (rect: CGRect, at: Date)?
     /// Menus/popups (layer > 0) must never be refocused: raising their app's window would dismiss them.
     private lazy var isTopLevel = windowLayer(windowID) == 0
 
@@ -226,7 +238,18 @@ final class InputTarget {
         case "focus":
             focus()
         case "move", "down", "up", "scroll":
-            guard let b = windowBounds(windowID) else { return }
+            // mid-drag, keep the position the drag started at: dragging the title bar moves the window, and
+            // following it would move the pointer with it, so the window would run away
+            let dragging = buttons != 0 && t != "down"
+            // otherwise moves and scrolls (100+ a second) reuse the window's position for up to 50 ms
+            let b: CGRect
+            if let r = recentBounds, dragging || ((t == "move" || t == "scroll") && -r.at.timeIntervalSinceNow < 0.05) {
+                b = r.rect
+            } else {
+                guard let fresh = windowBounds(windowID) else { return }
+                b = fresh
+                recentBounds = (fresh, Date())
+            }
             // fractions of the window, so the client never needs the window's size or the video's resolution
             let p = CGPoint(x: b.minX + num("x") * b.width, y: b.minY + num("y") * b.height)
             if t == "scroll" {
@@ -269,8 +292,7 @@ final class InputTarget {
             e?.flags = flags
             e?.post(tap: .cghidEventTap)
         case "text":
-            let utf16 = Array((m["s"] as? String ?? "").utf16)
-            for chunk in stride(from: 0, to: utf16.count, by: 20).map({ Array(utf16[$0..<min($0 + 20, utf16.count)]) }) {
+            for chunk in textChunks(m["s"] as? String ?? "") {
                 for down in [true, false] {
                     // the key code matters to apps that handle keys, not text (Space = Quick Look in Messages)
                     let e = CGEvent(keyboardEventSource: src, virtualKey: UInt16(num("code")), keyDown: down)
