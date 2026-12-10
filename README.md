@@ -2,6 +2,8 @@
 
 Use your Mac's apps from your Linux desktop, one window at a time. Each Mac window shows up as its own native Linux window: you can tile it, resize it, type in it and use its menus, as if the app were running on Linux. Use it to keep Messages next to your Linux work, use a Mac-only app, or check something on the Mac without leaving your desk.
 
+![Safari from the Mac tiled on a Linux desktop (niri), next to the Mac windows list and a Linux terminal](assets/hero.png)
+
 It isn't screen sharing: there's no remote desktop, only the windows you pick.
 
 ## What it does
