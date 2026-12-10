@@ -112,6 +112,13 @@ func textChunks(_ s: String) -> [[UInt16]] {
     return chunks
 }
 
+/// "asleep" when the Mac's display sleeps, "locked" at the lock screen, nil when windows are being drawn.
+func macSleepState() -> String? {
+    if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return "asleep" }
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    return session?["CGSSessionScreenIsLocked"] as? Bool == true ? "locked" : nil
+}
+
 /// Replays client input onto one window.
 /// shortcut: raises the window and posts global events at its screen position, so it moves the Mac's real
 /// cursor and fights anyone using the Mac; upgrade to per-pid posting / a virtual display in phase 2.
@@ -166,6 +173,7 @@ final class InputTarget {
             var seenWindows: Set<CGWindowID>? // the app's windows on screen when sharing began, plus those reported
             var reported = Set<CGWindowID>()   // windows reported to the client and still on screen
             var windowsCheckedAt = Date.distantPast
+            var sleeping: String? // what the client was last told: "locked", "asleep" or nil (awake)
             while !done {
                 var now: [CGWindowID: CGRect] = [:]
                 let parent = windowBounds(windowID) ?? .zero
@@ -190,9 +198,15 @@ final class InputTarget {
                                    "pw": parentSize.width, "ph": parentSize.height]) // the window's size, to place it by
                 }
                 for id in known.keys where now[id] == nil { events.append(["t": "popup_closed", "id": id]) }
+                // locked or display asleep: macOS draws nothing, so the picture freezes; say why
+                let state = macSleepState()
+                if state != sleeping {
+                    sleeping = state
+                    events.append(state.map { ["t": "sleep", "why": $0] } ?? ["t": "wake"])
+                }
                 // new windows of the app (Get Info, Settings, dialogs...): the client opens them too, centred on this
                 // one; at most every ~0.3 s, since listing windows costs more than the popup check
-                if -windowsCheckedAt.timeIntervalSinceNow >= 0.3 {
+                if sleeping == nil, -windowsCheckedAt.timeIntervalSinceNow >= 0.3 { // asleep, nothing opens
                     windowsCheckedAt = Date()
                     let mine = windowEntries(pid: pid).filter {
                         ($0["w"] as? CGFloat ?? 0) >= 100 && ($0["h"] as? CGFloat ?? 0) >= 60

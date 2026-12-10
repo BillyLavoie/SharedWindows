@@ -73,6 +73,11 @@ When the app opens another normal window while this one is shared (Get Info, Set
     {"t":"window","id":9012,"pid":567,"app":"Finder","title":"Programming Info","w":265,"h":600,"scale":2,...}
     {"t":"window_closed","id":9012}   closed or hidden (if it shows again, it's reported again)
 
+macOS draws nothing while the Mac is locked or its display sleeps, so the video freezes. The agent says so, once when it starts and again when it ends (and right away if the window is shared while it's already the case):
+
+    {"t":"sleep","why":"locked"}   or "asleep": the display is off (the Mac may go fully to sleep next, which ends the connection)
+    {"t":"wake"}
+
 Clicking the screen-recording pill macOS draws over the window's traffic lights (the top-left 90×44 points) shows the app's menu bar as a pop-up menu, reported like any other popup. Choosing an item triggers the real menu item.
 
 Input currently brings the window to the front and moves the Mac's real cursor.

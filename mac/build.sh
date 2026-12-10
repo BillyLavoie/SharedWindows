@@ -50,3 +50,24 @@ if [ "${1:-}" = install ]; then # ./build.sh install: also (re)install it in /Ap
   open "$DEST"
   echo "installed $DEST"
 fi
+if [ "${1:-}" = dmg ]; then # ./build.sh dmg: a notarized build/SharedWindows-<version>.dmg, for a GitHub release
+  # needs a "Developer ID Application" certificate (Apple Developer Program) and notarytool credentials saved once:
+  #   xcrun notarytool store-credentials sharedwindows --apple-id <you> --team-id <team>
+  DEVID="${DEVELOPER_ID:-$(security find-identity -v -p codesigning | grep -m1 '"Developer ID Application' | awk '{print $2}' || true)}"
+  [ -n "$DEVID" ] || { echo "No Developer ID Application certificate in the keychain." >&2; exit 1; }
+  VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Info.plist)
+  STAGE=build/dmg
+  DMG=build/SharedWindows-$VERSION.dmg
+  rm -rf "$STAGE" "$DMG"
+  mkdir -p "$STAGE"
+  cp -R "$APP" "$STAGE/SharedWindows.app"
+  ln -s /Applications "$STAGE/Applications" # drag the app onto it to install
+  # hardened runtime and a secure timestamp: both required for notarization
+  codesign --force --options runtime --timestamp --sign "$DEVID" "$STAGE/SharedWindows.app"
+  hdiutil create -quiet -volname SharedWindows -srcfolder "$STAGE" -format UDZO -ov "$DMG"
+  codesign --timestamp --sign "$DEVID" "$DMG"
+  xcrun notarytool submit "$DMG" --keychain-profile "${NOTARY_PROFILE:-sharedwindows}" --wait
+  xcrun stapler staple "$DMG" # so it opens without a warning even offline
+  spctl --assess --type open --context context:primary-signature -v "$DMG"
+  echo "built $DMG"
+fi

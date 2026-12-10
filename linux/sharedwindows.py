@@ -954,15 +954,28 @@ class RemoteWindow(Gtk.ApplicationWindow):
         self.sent_size = self.seen_size = None
         self.popups = {}
 
+        self.sleeping = None  # why the Mac draws nothing ("locked", "asleep"), or None
+        self.reconnecting = False
         try:
-            self.remote = Remote(info["id"], info.get("scale", 2), (info["w"], info["h"]), self.close, self.on_event)
+            self.remote = self.make_remote()
         except OSError:
             self.destroy()  # never shown: it mustn't keep the app running
             raise
         open_windows[info["id"]] = self
         self.picture = self.remote.picture
-        self.picture.set_focusable(True)
         self.overlay = Gtk.Overlay(child=self.picture)  # popups (menus) are drawn on top of the window here
+        # dimmed, with a dozing "Zzz", while the Mac is locked or asleep: says why the picture is frozen
+        self.zzz = Gtk.Label(css_classes=["sw-zzz"], use_markup=True, label=
+                             "<span size='900%' weight='bold'>Z</span><span size='650%' weight='bold' rise='30000'>z"
+                             "</span><span size='450%' weight='bold' rise='60000'>z</span>")
+        self.sleep_text = Gtk.Label(css_classes=["sw-sleep-text"])
+        self.sleep_layer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["sw-sleep"],
+                                   can_target=False, visible=False, valign=Gtk.Align.FILL, halign=Gtk.Align.FILL)
+        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, vexpand=True, valign=Gtk.Align.CENTER)
+        center.append(self.zzz)
+        center.append(self.sleep_text)
+        self.sleep_layer.append(center)
+        self.overlay.add_overlay(self.sleep_layer)
         # the video area takes the Mac window's exact shape; around it (and in its rounded corners) the window is
         # transparent rather than black
         self.frame = Gtk.AspectFrame(child=self.overlay, ratio=info["w"] / info["h"], obey_child=False)
@@ -973,9 +986,6 @@ class RemoteWindow(Gtk.ApplicationWindow):
         self.radius, self.radius_css = None, Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.radius_css,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_USER)
-        self.remote.on_paintable = lambda p: p.connect(
-            "invalidate-size", lambda p: p.get_intrinsic_height() > 0 and self.frame.set_ratio(
-                p.get_intrinsic_width() / p.get_intrinsic_height()))
 
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)  # before GTK's Tab/focus keys
         keys.connect("key-pressed", lambda c, kv, code, st: self.key(c, kv, True))
@@ -992,11 +1002,67 @@ class RemoteWindow(Gtk.ApplicationWindow):
         self.connect("close-request", self.on_close)
         GLib.timeout_add(250, self.track_size)
 
+    def make_remote(self):
+        info = self.info
+        remote = Remote(info["id"], info.get("scale", 2), (info["w"], info["h"]), self.stream_ended, self.on_event)
+        remote.picture.set_focusable(True)
+        remote.on_paintable = lambda p: p.connect(
+            "invalidate-size", lambda p: p.get_intrinsic_height() > 0 and self.frame.set_ratio(
+                p.get_intrinsic_width() / p.get_intrinsic_height()))
+        return remote
+
     def send(self, **msg):
         self.remote.send(**msg)
 
+    def set_sleeping(self, why):
+        self.sleeping = why
+        self.sleep_layer.set_visible(why is not None)
+        self.sleep_text.set_text({"locked": "Your Mac is locked", "asleep": "Your Mac is asleep"}.get(why, "") or
+                                 "Waiting for your Mac to wake up…")
+
+    def stream_ended(self):
+        """The video stopped: the Mac window closed (close this one too), or the Mac went to sleep (wait for it)."""
+        if not self.sleeping:
+            return self.close()
+        self.set_sleeping("gone")  # the connection is gone too: try again until the Mac answers
+        if not self.reconnecting:
+            self.reconnecting = True
+            GLib.timeout_add_seconds(3, self.try_reconnect)
+
+    def try_reconnect(self):
+        if self.info["id"] not in open_windows:  # closed meanwhile
+            return GLib.SOURCE_REMOVE
+        in_background(ensure_tunnel, self.reconnected)
+        return GLib.SOURCE_REMOVE  # reconnected() schedules the next try
+
+    def reconnected(self, tunnel_up):
+        if self.info["id"] not in open_windows:
+            return
+        try:
+            remote = self.make_remote() if tunnel_up else None
+        except OSError:
+            remote = None
+        if not remote:
+            GLib.timeout_add_seconds(3, self.try_reconnect)
+            return
+        self.reconnecting = False
+        for p in self.popups.values():
+            p.close()
+        self.popups.clear()
+        old, self.remote, self.picture = self.remote, remote, remote.picture
+        self.overlay.set_child(self.picture)
+        old.close()
+        self.sent_size = None  # send our size again
+        self.set_sleeping(None)  # the agent says right away if the Mac is still locked
+        if self.is_active():
+            self.picture.grab_focus()
+
     def on_event(self, ev):
-        if ev.get("t") == "popup":
+        if ev.get("t") == "sleep":
+            self.set_sleeping(ev.get("why", "asleep"))
+        elif ev.get("t") == "wake":
+            self.set_sleeping(None)
+        elif ev.get("t") == "popup":
             if ev["id"] in self.popups:
                 self.popups[ev["id"]].place(ev)
             else:
@@ -1148,7 +1214,12 @@ def main():
 
     def activate(a):
         css = Gtk.CssProvider()  # Mac windows show without a black backdrop (see RemoteWindow)
-        css.load_from_string("window.sw-remote { background: none; }")
+        css.load_from_string("window.sw-remote { background: none; }"
+                             ".sw-sleep { background: rgba(0, 0, 0, 0.55); color: white; text-shadow: 0 2px 8px rgba(0, 0, 0, 0.6); }"
+                             ".sw-sleep-text { font-size: 150%; font-weight: 600; }"
+                             ".sw-zzz { animation: sw-doze 2.4s ease-in-out infinite; }"
+                             "@keyframes sw-doze { 0%, 100% { opacity: 0.5; transform: translateY(4px); }"
+                             " 50% { opacity: 1; transform: translateY(-4px); } }")
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         Gdk.Display.get_default().get_clipboard().connect("changed", clipboard_changed)
         if a.get_windows():  # launched again: show what's already open

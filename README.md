@@ -134,5 +134,9 @@ The wire protocol is plain text and JSON lines plus raw video; it's documented i
 
 - **Menus are cut off at the window's edge.** A menu that reaches past the shared window's edge is clipped there.
 - **Copying files** is limited to 64 MB per copy, and folders are skipped.
-- **The Mac must stay unlocked:** macOS draws nothing while it's locked.
+- **The Mac must stay awake and unlocked:** macOS draws nothing while it's locked or its display sleeps. Shared windows dim and show a "Zzz" meanwhile, and if the Mac goes fully to sleep they wait and reconnect when it wakes.
 - **Input moves the Mac's own pointer** and brings the window you're using to the front, so the Mac isn't comfortable to use by someone else at the same time.
+
+## License
+
+SharedWindows is free software under the [GNU General Public License v3.0](LICENSE): you can use, study, change and share it, and anything you distribute that's built from it must be shared under the same license.
