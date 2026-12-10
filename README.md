@@ -18,8 +18,7 @@ It isn't screen sharing: there's no remote desktop, only the windows you pick.
 
 **Mac**
 - macOS 14 or later.
-- Xcode or its Command Line Tools, to build the app (Swift 6).
-- An Apple Development certificate is recommended. Without one, the app is signed ad hoc and macOS asks for its permissions again after every rebuild.
+- To build it yourself instead of downloading it: Xcode or its Command Line Tools (Swift 6). An Apple Development certificate is recommended; without one, the app is signed ad hoc and macOS asks for its permissions again after every rebuild.
 
 **Linux**
 - A Wayland desktop (developed on niri).
@@ -39,7 +38,9 @@ Package names change between releases; the GTK 4 video sink is the one most like
 
 ### 1. Install the Mac app
 
-On the Mac, clone this repository and run:
+Download `SharedWindows-<version>.dmg` from the [latest release](https://github.com/BillyLavoie/SharedWindows/releases/latest), open it and drag **SharedWindows** to **Applications**, then open it from there. It's notarized by Apple, so it opens without warnings.
+
+Or build it yourself: on the Mac, clone this repository and run:
 
 ```sh
 mac/build.sh install
